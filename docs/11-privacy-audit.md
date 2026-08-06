@@ -5,6 +5,13 @@ the quantile mechanism, a consent bypass, and eleven other findings. Fixes lande
 quantile mechanism, the published counts and the provenance stamp. This document is the
 re-audit against the changed code and supersedes the first pass throughout.
 
+**Update, 6 August 2026 — F-2 is fixed.** Observations now carry `consentedSubjectCount`
+(the `coop_licensing` tier, resolved against the ledger at ingest and counted at rollup),
+k-anonymity counts it, and the gate refuses rows where it is zero regardless of the
+caller's predicate. The `VULN-10` reproductions are converted to `HOLDS-11` guards per the
+suite's convention. One residual stays open — recorded in the F-2 section below. **F-8 is
+now the head of the queue.**
+
 **Scope.** `src/core/privacy/release-gate.ts`, `src/core/privacy/k-anonymity.ts`,
 `src/core/privacy/differential-privacy.ts`, `src/core/consent.ts`, `src/core/identity.ts`,
 `src/core/redaction.ts`, and the wired call path through `src/api/server.ts` and
@@ -39,6 +46,8 @@ Two things still block the claim:
 1. **The consent model is still not connected to the release path** (F-2, unchanged). The
    only production caller passes a per-workspace boolean instead of consulting the ledger. A
    subject who explicitly withdrew is still in the licensed dataset. Untouched by this round.
+   *(Fixed after this audit, 6 August 2026 — see the F-2 section for what landed and what
+   remains.)*
 
 2. **The unit of privacy is one row of the `values` array; the declared unit of contribution
    is one workspace** (F-8, escalated to Critical). Nothing bounds rows per workspace, so a
@@ -105,7 +114,7 @@ Also verified as sound in this pass and newly guarded:
 
 | # | Finding | Severity | Works? | Change |
 |---|---|---|---|---|
-| F-2 | Co-op release never consults per-subject consent | **Critical** | Yes | unchanged |
+| F-2 | Co-op release never consults per-subject consent | **Critical** | No | **fixed post-audit (6 Aug 2026)** |
 | F-8 | Privacy unit is a row; declared unit is a workspace | **Critical** | Yes | **escalated + regression** |
 | F-3 | Privacy budget keyed on attacker-supplied metadata | **High** | Yes | unchanged |
 | F-4 | Coarsening ladder multiplies ε over nested populations | **High** | Yes | partly mitigated |
@@ -126,6 +135,25 @@ Also verified as sound in this pass and newly guarded:
 ### F-2 — Co-op release never consults per-subject consent
 
 **Severity: Critical. Unchanged.** `src/api/server.ts:204`, `src/api/store.ts:52`.
+
+> **Status update, 6 August 2026 — fixed as prescribed below.** `WorkspaceObservation` now
+> carries `consentedSubjectCount`, computed at rollup over the metric's own denominator by
+> the same per-event unanimity rule the benchmark tier uses: consent is resolved against
+> the ledger at ingest and carried on each event, so a withdrawal strips the subject once
+> any post-withdrawal event arrives. `checkKAnonymity` counts it — a workspace with zero
+> licensed subjects is not a contributor at all — and the gate drops zero-consent rows
+> itself, so no caller predicate can reintroduce the bypass. The production predicate
+> requires both the workspace flag and `consentedSubjectCount > 0`; enrolment became
+> necessary, not sufficient (B1's framing in docs/10). Guarded by `HOLDS-11` (4 tests,
+> including a ledger → ingest → rollup withdrawal round-trip).
+>
+> **Residual.** The observation's *value* is still computed over the benchmark-tier
+> denominator: a subject who granted `benchmark_contribution` but denied `coop_licensing`
+> no longer counts toward any threshold, but still influences the value their workspace
+> contributes. Removing that influence means computing licensed observations at the
+> licensing tier (rollup already takes a `purpose` option) or folding the recomputation
+> into F-8's one-value-per-workspace collapse. Recorded rather than silently absorbed:
+> the counts are consent-clean, the distribution is not yet.
 
 ```ts
 (o) => store.hasCoopConsent(o.workspaceId)      // server.ts
@@ -653,7 +681,8 @@ Attacks attempted in this pass that failed. Each is now a regression guard.
 ## Recommended order of work
 
 1. **F-2** — wire per-subject `coop_licensing` into the release predicate. Nothing should be
-   licensed until this lands.
+   licensed until this lands. *(Done, 6 August 2026, with the value-influence residual
+   recorded in its section.)*
 2. **F-8** — collapse to one value per workspace before step 4. One change closes a live DP
    violation in the mean, closes the percentile channel at scale, and makes the 34% dominance
    check mean what it says.

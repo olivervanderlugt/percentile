@@ -24,8 +24,11 @@
  *
  *   FIXED and now guarded : the Laplace-on-a-quantile DP violation (HOLDS-Q*), the sybil
  *                           percentile readout (HOLDS-S*), naive count differencing
- *                           (HOLDS-C1), the provenance stamp (HOLDS-P1).
- *   STILL LIVE            : VULN-3, VULN-3b, VULN-4, VULN-5, VULN-8, VULN-9, VULN-10..13.
+ *                           (HOLDS-C1), the provenance stamp (HOLDS-P1), and — third
+ *                           pass — the consent bypass, F-2: the release path counted a
+ *                           workspace toggle instead of per-subject coop_licensing
+ *                           (HOLDS-11).
+ *   STILL LIVE            : VULN-3, VULN-3b, VULN-4, VULN-5, VULN-8, VULN-9, VULN-11..13.
  *   NEW / RESHAPED        : VULN-4 moved from the percentile channel to the mean and is
  *                           now the headline DP violation; VULN-6 is a new adaptive break
  *                           of count generalisation; VULN-9 is the same commercial problem
@@ -48,13 +51,14 @@ import { ConsentLedger } from '../src/core/consent.ts';
 import { ingest } from '../src/core/ingest.ts';
 import { redactProperties } from '../src/core/redaction.ts';
 import {
+  deriveConsentAnchor,
   deriveSubjectKey,
   epochFor,
   EPOCH_DAYS,
   subjectKeysForRetentionWindow,
 } from '../src/core/identity.ts';
 import { MemoryStore } from '../src/api/store.ts';
-import { coarsen, matchesCohort } from '../src/core/aggregate/rollup.ts';
+import { coarsen, matchesCohort, rollup } from '../src/core/aggregate/rollup.ts';
 import type { AggregateRelease, CohortKey, RawEvent, WorkspaceObservation } from '../src/core/types.ts';
 
 const COHORT: CohortKey = {
@@ -74,7 +78,16 @@ function obs(
   subjectCount = 5,
   cohort: CohortKey = COHORT,
 ): WorkspaceObservation {
-  return { workspaceId, cohort, metric: METRIC.name, value, subjectCount };
+  // Attack cohorts are fully licensed by default — every attack here is on the noise and
+  // threshold machinery, and must work *despite* consent being in order.
+  return {
+    workspaceId,
+    cohort,
+    metric: METRIC.name,
+    value,
+    subjectCount,
+    consentedSubjectCount: subjectCount,
+  };
 }
 
 /** Run the gate and insist it released, so attack code stays readable. */
@@ -489,7 +502,10 @@ describe('VULN-5: refusals leak exact counts and cost zero epsilon', () => {
   });
 
   test('VULN: the human-readable explanation alone recovers the exact subject count', () => {
-    const many = Array.from({ length: 12 }, (_, i) => obs(`w${i}`, 0.3, 0));
+    // Sybils carry one subject each — since F-2's fix a zero-subject workspace no longer
+    // counts as a contributor, so the attacker pays 12 subjects to clear that check and
+    // subtracts them again afterwards. The oracle itself is untouched.
+    const many = Array.from({ length: 12 }, (_, i) => obs(`w${i}`, 0.3, 1));
     many.push(obs('target', 0.3, 361));
     const out = gateRelease(COHORT, METRIC, many, () => true, 'head', {
       budget: new PrivacyBudget(),
@@ -497,7 +513,7 @@ describe('VULN-5: refusals leak exact counts and cost zero epsilon', () => {
     assert.equal(out.released, false);
     if (out.released) return;
     const shortfall = Number(/needs (\d+) more/.exec(out.explanation)?.[1]);
-    assert.equal(500 - shortfall, 361, 'the in-product prose is an exact count disclosure');
+    assert.equal(500 - shortfall - 12, 361, 'the in-product prose is an exact count disclosure');
   });
 
   test('VULN: the dominance shortfall discloses the largest contributor\'s subject count', () => {
@@ -881,44 +897,126 @@ describe('VULN-9: below ~10,000 contributors the published ladder is pure noise'
 // STILL LIVE — consent, jurisdiction, redaction, identity. Unchanged by the fixes.
 // ===========================================================================
 
-describe('VULN-10: co-op release ignores per-subject consent entirely', () => {
+describe('HOLDS-11: the release path now counts per-subject coop_licensing consent (was VULN-10)', () => {
   /**
-   * The gate's consent filter is correct and is proved correct in HOLDS-1 below. The
-   * problem is the predicate the one production caller passes it.
+   * VULN-10, both prior passes: the one production caller passed
+   * `(o) => store.hasCoopConsent(o.workspaceId)` — a per-WORKSPACE boolean set by the
+   * developer that never read the ConsentLedger, so sticky withdrawal, the jurisdiction
+   * defaults and GPC/DNT had zero effect on what was licensed. A subject who explicitly
+   * withdrew was still in the licensed dataset.
    *
-   * src/api/server.ts:204 —  (o) => store.hasCoopConsent(o.workspaceId)
-   * src/api/store.ts:52    —  returns profile.coopEnrolled
-   *
-   * A per-WORKSPACE boolean set by the developer. It never reads the ConsentLedger, so the
-   * three-tier purpose model, sticky withdrawal, the jurisdiction defaults and the GPC/DNT
-   * handling in the /v1/events path all have zero effect on what is licensed.
+   * Fixed in three connected places, each pinned below: observations carry
+   * `consentedSubjectCount` (resolved against the ledger at ingest, counted at rollup
+   * over the metric's own denominator); `checkKAnonymity` counts licensed subjects, not
+   * raw ones; and the gate refuses rows with zero licensed subjects regardless of what
+   * the caller's predicate says.
    */
-  test('VULN: a subject who explicitly withdrew is still co-op eligible', () => {
+  test('HOLDS: a coop denial on the ledger flows through ingest and rollup to the licensed count', () => {
     const ledger = new ConsentLedger();
+    const deps = { identity: SECRET, ledger };
+    const raw = (identifier: string, eventId: string, occurredAt: string): RawEvent => ({
+      workspaceId: 'ws1',
+      eventId,
+      name: 'page_view',
+      occurredAt,
+      identifier,
+      properties: {},
+      context: { jurisdiction: 'US', builder: 'lovable' },
+    });
+    const coop = (identifier: string, state: 'granted' | 'withdrawn', recordedAt: string) =>
+      ledger.append({
+        workspaceId: 'ws1',
+        subjectKey: deriveConsentAnchor(SECRET, 'ws1', identifier),
+        purpose: 'coop_licensing',
+        state,
+        source: 'explicit_ui',
+        recordedAt,
+        jurisdiction: 'US',
+        noticeVersion: 'v1',
+      });
+
+    coop('alice', 'granted', '2026-07-10T00:00:00Z');
+    coop('bob', 'granted', '2026-07-10T00:00:00Z');
+
+    const events = [
+      ingest(raw('alice', 'e1', '2026-07-15T10:00:00Z'), deps),
+      ingest(raw('bob', 'e2', '2026-07-15T11:00:00Z'), deps),
+    ];
+    // Alice withdraws from licensing only — her benchmark consent is untouched, because
+    // the tiers must not cascade. Her next event loses the coop purpose at ingest.
+    coop('alice', 'withdrawn', '2026-07-16T00:00:00Z');
+    events.push(ingest(raw('alice', 'e3', '2026-07-16T10:00:00Z'), deps));
+
+    const clean = events.map((o) => {
+      assert.equal(o.accepted, true);
+      return (o as Extract<typeof o, { accepted: true }>).event;
+    });
+
+    const out = rollup(
+      clean,
+      { workspaceId: 'ws1', vertical: 'b2b_saas' },
+      {
+        metrics: [{ name: 'any', lo: 0, hi: 1, succeeded: () => true }],
+        now: '2026-07-20T00:00:00Z',
+      },
+    );
+    assert.equal(out.observations.length, 1);
+    const o = out.observations[0]!;
+    assert.equal(o.subjectCount, 2, 'both subjects still consent to benchmarking');
+    assert.equal(o.consentedSubjectCount, 1, 'only bob may be licensed after the withdrawal');
+  });
+
+  test('HOLDS: the workspace toggle alone can no longer license withdrawn subjects', () => {
     const store = new MemoryStore();
     store.upsertProfile({
       workspaceId: 'ws1',
       builder: 'lovable',
       vertical: 'b2b_saas',
       sizeBucket: '1k-10k',
-      coopEnrolled: true,
+      coopEnrolled: true, // the developer flipped the flag — exactly the original attack
     });
 
-    const subject = deriveSubjectKey(SECRET, 'ws1', 'alice', '2026-07-15T00:00:00Z');
-    ledger.withdrawAll('ws1', subject, 'EU', '2026-07-16T00:00:00Z');
+    const row: WorkspaceObservation = {
+      workspaceId: 'ws1',
+      cohort: COHORT,
+      metric: METRIC.name,
+      value: 0.4,
+      subjectCount: 5000,
+      consentedSubjectCount: 0, // ...but every subject withdrew from licensing
+    };
 
-    assert.equal(ledger.resolve('ws1', subject, 'coop_licensing', 'EU'), 'withdrawn');
-    assert.equal(
-      store.hasCoopConsent('ws1'),
-      true,
-      'the release-gate predicate says yes for a subject who said no',
-    );
+    // The production predicate refuses, and so does a predicate that says yes to
+    // everything — the per-subject half of the check lives inside the gate.
+    for (const predicate of [
+      (o: WorkspaceObservation) => store.hasCoopConsent(o.workspaceId) && o.consentedSubjectCount > 0,
+      () => true,
+    ]) {
+      const out = gateRelease(COHORT, METRIC, [row], predicate, 'head', {
+        budget: new PrivacyBudget(),
+      });
+      assert.equal(out.released, false);
+      assert.equal(out.released === false && out.reason, 'no_consented_observations');
+    }
   });
 
-  test('VULN: observations carry no consent state for the gate to filter on', () => {
+  test('HOLDS: benchmark-only subjects cannot prop a cohort over the k thresholds', () => {
+    // 20 workspaces × 400 raw subjects sails past every bar — but only 10 per workspace
+    // agreed to be licensed, and 200 licensed subjects is below MIN_SUBJECTS.
+    const rows = Array.from({ length: 20 }, (_, i) => ({
+      ...obs(`w${i}`, 0.3, 400),
+      consentedSubjectCount: 10,
+    }));
+    const verdict = checkKAnonymity(rows);
+    assert.equal(verdict.ok, false);
+    assert.equal(verdict.ok === false && verdict.reason, 'too_few_subjects');
+    assert.equal(verdict.subjectCount, 200, 'k stands on licensed subjects, not raw ones');
+  });
+
+  test('HOLDS: observations now carry the consent state the gate filters on', () => {
     const o = obs('ws1', 0.4, 500);
     assert.deepEqual(Object.keys(o).sort(), [
       'cohort',
+      'consentedSubjectCount',
       'metric',
       'subjectCount',
       'value',

@@ -70,8 +70,9 @@ Read the header comment before editing.
 ## Current state — read these first
 
 - `docs/11-privacy-audit.md` — red-team findings and the recommended order of work.
-  **Start here.** F-2 (the release path reads a developer flag instead of per-subject
-  consent) is the next thing to build.
+  **Start here.** F-2 is fixed (per-subject `coop_licensing` now gates the release path,
+  6 Aug 2026). F-8 — collapse to one value per workspace before the noise mechanisms —
+  is the next thing to build.
 - `docs/10-legal-review.md` — seven blocking items before any data licence.
 - `docs/04-data-governance.md` — the legal design, including an explicit section on what
   the design does *not* yet guarantee.

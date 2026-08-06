@@ -99,7 +99,13 @@ export function gateRelease(
 ): ReleaseOutcome {
   // 1. Consent filter. Non-consented rows are not merely excluded from the output —
   //    they must not influence thresholds either, or their existence leaks.
-  const eligible = observations.filter(consented);
+  //
+  //    Two conditions, both required. The caller's predicate carries whatever the caller
+  //    knows (e.g. the workspace signed the co-op addendum); `consentedSubjectCount > 0`
+  //    is enforced here, unconditionally, so no caller can license an observation whose
+  //    subjects never granted `coop_licensing`. The per-subject condition living inside
+  //    the gate — not in the predicate — is what makes it auditable in this one file.
+  const eligible = observations.filter((o) => consented(o) && o.consentedSubjectCount > 0);
   if (eligible.length === 0) {
     return {
       released: false,

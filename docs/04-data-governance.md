@@ -106,9 +106,13 @@ describing an architecture the code did not fully implement. Those gaps are trac
 [10-legal-review.md](10-legal-review.md) and [11-privacy-audit.md](11-privacy-audit.md).
 The ones that bear directly on the claims made here:
 
-- **Per-subject co-op consent is collected, hash-chained and tested — and not yet read by
-  the release path**, which filters on the developer's enrolment flag instead. Until that
-  is wired, the Recital 26 argument on this page is not supported by the running code.
+- **Per-subject co-op consent is now read by the release path** (fixed 6 August 2026):
+  observations carry a `consentedSubjectCount` resolved from the ledger, k-anonymity counts
+  only licensed subjects, and the gate refuses rows without any — the developer's enrolment
+  flag is a necessary condition, no longer a sufficient one. What is *not* yet guaranteed:
+  released values are still computed over the benchmark-consent denominator, so a subject
+  who declined licensing can still influence (though never be counted in) a released
+  statistic. See F-2's residual in [11-privacy-audit.md](11-privacy-audit.md).
 - **The ε budget is per (cohort, metric), and a person appears in many cohorts and many
   periods.** Per-*release* ε is bounded; per-*individual lifetime* ε is not. A budget that
   resets on a calendar boundary is arithmetically close to no budget at all, because a

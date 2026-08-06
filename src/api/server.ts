@@ -209,11 +209,18 @@ app.get('/v1/benchmarks', (c) => {
   };
 
   const observations = store.observationsForCohort(cohort, metricName);
+  // Eligibility is two independent facts, and both must hold. The workspace-level flag
+  // says the developer signed the co-op addendum; `consentedSubjectCount` says how many
+  // of the observation's own subjects granted `coop_licensing` (resolved against the
+  // ledger at ingest, counted at rollup). The flag alone was F-2 in docs/11: it let a
+  // developer's toggle license subjects who had explicitly withdrawn. The gate also
+  // enforces the per-subject half itself, so this predicate could not reintroduce that
+  // bug even if it regressed.
   const outcome = gateRelease(
     cohort,
     { name: metricName, lo: 0, hi: 1 },
     observations,
-    (o) => store.hasCoopConsent(o.workspaceId),
+    (o) => store.hasCoopConsent(o.workspaceId) && o.consentedSubjectCount > 0,
     ledger.head(),
     { budget },
   );

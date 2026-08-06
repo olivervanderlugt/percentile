@@ -11,6 +11,12 @@
  *
  * There is also a dominance check. Ten contributors clears k, but if one of them supplies
  * 90% of the subjects the "aggregate" is really that one company's number wearing a hat.
+ *
+ * Subjects are counted at the `coop_licensing` tier (`consentedSubjectCount`), not the
+ * raw denominator. Everything these thresholds guard is bound for release, so a cohort
+ * must clear them on people who agreed to be licensed — subjects who agreed only to be
+ * benchmarked must not prop a release over the bar, and a workspace with zero licensed
+ * subjects is not a contributor at all. (F-2 in docs/11-privacy-audit.md.)
  */
 
 import type { WorkspaceObservation } from '../types.ts';
@@ -56,9 +62,16 @@ export function checkKAnonymity(
   const maxShare = opts.maxContributorShare ?? MAX_CONTRIBUTOR_SHARE;
 
   // Distinct workspaces — one workspace submitting many rows is still one contributor.
+  // A row with no licensed subjects contributes nothing: not to the subject total, and
+  // not to the contributor count either, or ten workspaces of unlicensed subjects could
+  // clear k for a release built on two real ones.
   const byWorkspace = new Map<string, number>();
   for (const o of observations) {
-    byWorkspace.set(o.workspaceId, (byWorkspace.get(o.workspaceId) ?? 0) + o.subjectCount);
+    if (o.consentedSubjectCount <= 0) continue;
+    byWorkspace.set(
+      o.workspaceId,
+      (byWorkspace.get(o.workspaceId) ?? 0) + o.consentedSubjectCount,
+    );
   }
 
   const contributorCount = byWorkspace.size;

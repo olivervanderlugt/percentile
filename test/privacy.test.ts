@@ -160,12 +160,17 @@ describe('redaction', () => {
 });
 
 describe('k-anonymity', () => {
-  const obs = (workspaceId: string, subjectCount: number): WorkspaceObservation => ({
+  const obs = (
+    workspaceId: string,
+    subjectCount: number,
+    consentedSubjectCount = subjectCount,
+  ): WorkspaceObservation => ({
     workspaceId,
     cohort: { builder: 'lovable', vertical: 'b2b_saas', sizeBucket: '1k-10k', period: '2026-W30' },
     metric: 'activation_rate',
     value: 0.2,
     subjectCount,
+    consentedSubjectCount,
   });
 
   test('suppresses cohorts with too few contributors', () => {
@@ -197,6 +202,29 @@ describe('k-anonymity', () => {
     assert.equal(verdict.ok === false && verdict.contributorCount, 1);
   });
 
+  test('counts licensed subjects, not raw ones', () => {
+    // 20 workspaces × 200 raw subjects clears every bar — but only ten per workspace
+    // agreed to be licensed, and thresholds must stand on the people being released.
+    const list = Array.from({ length: 20 }, (_, i) => obs(`w${i}`, 200, 10));
+    const verdict = checkKAnonymity(list);
+    assert.equal(verdict.ok, false);
+    assert.equal(verdict.ok === false && verdict.reason, 'too_few_subjects');
+    assert.equal(verdict.subjectCount, 200);
+  });
+
+  test('a workspace with zero licensed subjects is not a contributor', () => {
+    // Otherwise ten workspaces of benchmark-only subjects could clear the contributor
+    // bar for a release actually built from two real ones.
+    const list = [
+      ...Array.from({ length: 9 }, (_, i) => obs(`w${i}`, 200)),
+      ...Array.from({ length: 6 }, (_, i) => obs(`none${i}`, 200, 0)),
+    ];
+    const verdict = checkKAnonymity(list);
+    assert.equal(verdict.ok, false);
+    assert.equal(verdict.ok === false && verdict.reason, 'too_few_contributors');
+    assert.equal(verdict.contributorCount, 9);
+  });
+
   test('passes a healthy cohort', () => {
     const list = Array.from({ length: 20 }, (_, i) => obs(`w${i}`, 200));
     const verdict = checkKAnonymity(list);
@@ -222,6 +250,7 @@ describe('release gate', () => {
       metric: 'activation_rate',
       value: 0.05 + i * 0.02,
       subjectCount: 400,
+      consentedSubjectCount: 400,
     }));
 
   test('releases a healthy consented cohort with a monotonic percentile ladder', () => {
@@ -240,6 +269,16 @@ describe('release gate', () => {
   test('refuses to release when nobody consented to licensing', () => {
     const budget = new PrivacyBudget();
     const out = gateRelease(cohort, metric, healthy(), () => false, 'head0', { budget });
+    assert.equal(out.released, false);
+    assert.equal(out.released === false && out.reason, 'no_consented_observations');
+  });
+
+  test('drops rows with no licensed subjects even when the predicate consents', () => {
+    // The per-subject condition lives inside the gate, not in the caller's predicate —
+    // a sloppy caller must not be able to license subjects who never granted the tier.
+    const budget = new PrivacyBudget();
+    const observations = healthy().map((o) => ({ ...o, consentedSubjectCount: 0 }));
+    const out = gateRelease(cohort, metric, observations, () => true, 'head0', { budget });
     assert.equal(out.released, false);
     assert.equal(out.released === false && out.reason, 'no_consented_observations');
   });

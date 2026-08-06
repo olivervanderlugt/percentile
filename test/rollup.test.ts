@@ -290,6 +290,41 @@ describe('rollup', () => {
     assert.equal(out.observations[0]!.subjectCount, 1, 'only the consenting subject is counted');
   });
 
+  test('the licensing tier is counted separately and never cascades from benchmarking', () => {
+    // docs/04: agreeing to be benchmarked is not agreeing to be sold in a dataset. Both
+    // counts travel on the observation so the release path can tell them apart.
+    const events = [
+      ev({ subjectKey: 'licensed', name: 'signup_completed' }),
+      ev({
+        subjectKey: 'benchmark_only',
+        name: 'signup_completed',
+        permittedPurposes: ['product_analytics', 'benchmark_contribution'],
+      }),
+    ];
+    const out = rollup(events, CONFIG, { metrics: [ACTIVATION], now: NOW });
+    const o = out.observations[0]!;
+    assert.equal(o.subjectCount, 2, 'both subjects agreed to be benchmarked');
+    assert.equal(o.consentedSubjectCount, 1, 'only one agreed to be licensed');
+  });
+
+  test('a coop withdrawal mid-period removes the subject from the licensed count entirely', () => {
+    // Same unanimity rule as the benchmark tier: a withdrawal shows up as later events
+    // losing the purpose, and earlier events must not keep the person licensable.
+    const events = [
+      ev({ subjectKey: 'quitter', occurredAt: at(0) }),
+      ev({
+        subjectKey: 'quitter',
+        name: 'signup_completed',
+        occurredAt: at(1),
+        permittedPurposes: ['product_analytics', 'benchmark_contribution'],
+      }),
+    ];
+    const out = rollup(events, CONFIG, { metrics: [ACTIVATION], now: NOW });
+    const o = out.observations[0]!;
+    assert.equal(o.subjectCount, 1, 'benchmark consent held throughout');
+    assert.equal(o.consentedSubjectCount, 0, 'licensing consent did not');
+  });
+
   test('a subject whose consent lapses mid-period is dropped entirely, not partially', () => {
     // Consent is resolved per event at ingest, so a withdrawal looks like later events
     // losing the purpose. Counting the earlier ones would keep a withdrawn person
@@ -448,6 +483,7 @@ describe('cohort coarsening', () => {
     metric: 'activation_rate',
     value: 0.2,
     subjectCount,
+    consentedSubjectCount: subjectCount,
   });
 
   const many = (n: number, prefix: string, over: Partial<CohortKey> = {}) =>
@@ -612,6 +648,7 @@ describe('cohort coarsening', () => {
       ...own,
       workspaceId: `peer_${i}`,
       subjectCount: 60,
+      consentedSubjectCount: 60,
     }));
     const res = narrowestReleasableCohort(own.cohort, [own, ...peers]);
     assert.equal(res.resolved, true);

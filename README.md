@@ -72,7 +72,7 @@ A working core, not a slide deck.
 
 ```bash
 npm install
-npm test                  # 43 tests, privacy invariants included
+npm test                  # 199 tests, privacy invariants included
 npm run typecheck
 npm run model -- all      # bear / base / bull side by side
 PERCENTILE_ROOT_SECRET=$(openssl rand -hex 32) npm start

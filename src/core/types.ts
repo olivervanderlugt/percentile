@@ -124,6 +124,16 @@ export interface WorkspaceObservation {
   value: number;
   /** Number of distinct subjects behind this value. Drives k-anonymity checks. */
   subjectCount: number;
+  /**
+   * Of those subjects, how many carry `coop_licensing` — the third consent tier,
+   * inclusion in datasets licensed to third parties. Resolved against the consent
+   * ledger at ingest and carried per event; rollup applies the same unanimity rule
+   * it applies to `benchmark_contribution`. This is the count the release path
+   * stands on: a release must clear its thresholds on people who agreed to be
+   * licensed, not merely on people who agreed to be benchmarked. Tiers must not
+   * cascade (docs/04), which is why both counts travel on the observation.
+   */
+  consentedSubjectCount: number;
 }
 
 /** The output of aggregation — the only shape allowed to leave the co-op plane. */

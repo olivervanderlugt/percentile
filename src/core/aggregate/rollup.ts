@@ -14,10 +14,12 @@
  *
  * Two rules are load-bearing; the rest of this file is detail.
  *
- *   1. Only subjects carrying `benchmark_contribution` may reach an observation. An
- *      observation is bound for the co-op plane, and nothing downstream would catch a
- *      mistake here — the release gate filters *workspaces*, not subjects. Getting this
- *      wrong silently puts non-consented people into a dataset we sell.
+ *   1. Only subjects carrying `benchmark_contribution` may reach an observation, and the
+ *      `coop_licensing` tier is counted here too (`consentedSubjectCount`). An observation
+ *      is bound for the co-op plane, and nothing downstream can catch a mistake here —
+ *      the release gate trusts these counts because rollup is the last place the
+ *      per-event consent state is visible. Getting this wrong silently puts
+ *      non-consented people into a dataset we sell.
  *   2. A coarsened comparison must never be presented as an exact one. Widening the cohort
  *      is good product; hiding that we widened it is a lie about what the number means, and
  *      it is the kind of lie a buyer's compliance team would find.
@@ -165,14 +167,27 @@ export interface MetricValue {
   subjectCount: number;
 }
 
+/**
+ * The subjects a metric's value stands on: mature and qualifying. Exported so rollup can
+ * apply further per-subject filters (the coop_licensing count) to exactly the same set
+ * the value was computed over — recomputing "the denominator" anywhere else would let
+ * the two drift.
+ */
+export function metricDenominator(
+  def: MetricDefinition,
+  timelines: readonly SubjectTimeline[],
+): SubjectTimeline[] {
+  const maturityMs = (def.maturityDays ?? 0) * DAY_MS;
+  const mature = timelines.filter((t) => t.nowMs - t.firstSeenMs >= maturityMs);
+  return def.qualifies ? mature.filter((t) => def.qualifies!(t)) : mature;
+}
+
 /** Returns null when nobody qualifies. A metric with an empty denominator is not a zero. */
 export function computeMetric(
   def: MetricDefinition,
   timelines: readonly SubjectTimeline[],
 ): MetricValue | null {
-  const maturityMs = (def.maturityDays ?? 0) * DAY_MS;
-  const mature = timelines.filter((t) => t.nowMs - t.firstSeenMs >= maturityMs);
-  const denominator = def.qualifies ? mature.filter((t) => def.qualifies!(t)) : mature;
+  const denominator = metricDenominator(def, timelines);
   if (denominator.length === 0) return null;
 
   const numerator = denominator.filter((t) => def.succeeded(t)).length;
@@ -649,12 +664,21 @@ export function rollup(
     for (const def of opts.metrics) {
       const computed = computeMetric(def, cohortSubjects);
       if (computed === null) continue;
+      // The licensing tier is counted with the same unanimity rule as the benchmark
+      // tier above: every event must carry `coop_licensing`, so a withdrawal — which
+      // shows up as later events losing the purpose — removes the subject from the
+      // licensed count entirely. Counted over the metric's own denominator, so the
+      // count and the value stand on the same people.
+      const consentedSubjectCount = metricDenominator(def, cohortSubjects).filter((t) =>
+        t.events.every((e) => e.permittedPurposes.includes('coop_licensing')),
+      ).length;
       observations.push({
         workspaceId: config.workspaceId,
         cohort,
         metric: def.name,
         value: computed.value,
         subjectCount: computed.subjectCount,
+        consentedSubjectCount,
       });
     }
   }

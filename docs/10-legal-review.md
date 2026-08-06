@@ -25,6 +25,9 @@ anything. `benchmark_contribution` is never read either. Until this is fixed, ev
 statement in `docs/04` about consent-filtered aggregates is false, and so is the Recital 26
 argument built on top of it, and so is the co-op addendum's warranty chain, and so is the
 CNIL analytics exemption. This is one predicate function. It is also the entire company.
+*(Update, 6 August 2026: B1 landed — observations carry per-subject `coop_licensing`
+counts, the gate enforces them, and enrolment is now necessary-not-sufficient. See docs/11
+F-2 for the residual. `benchmark_contribution` was already read at rollup.)*
 
 **2. The differential-privacy guarantee is not sound, so "we apply ε-differential privacy"
 is currently a claim you cannot substantiate.** Laplace noise is applied to *percentiles* at
