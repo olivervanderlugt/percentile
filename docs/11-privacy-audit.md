@@ -16,8 +16,15 @@ now the head of the queue.**
 one value per workspace (the `subjectCount`-weighted mean of that workspace's rows) before
 either noise mechanism runs, and asserts one row per contributor against the k-anonymity
 verdict. The `VULN-4` reproductions are converted to `HOLDS-12` guards per the suite's
-convention — details in the F-8 section below. **F-16 — not F-8 — is now the head of the
-queue.**
+convention — details in the F-8 section below.
+
+**Update, 7 August 2026 — F-16 is fixed.** `gateRelease` now publishes `countBand(n, floor)`
+— a single k-threshold band (`'≥10'` / `'≥500'`) — instead of `generaliseCount(n)`'s
+multi-rung ladder. There is no second rung for an adaptive adversary to escalate to, so the
+binary-search attack that recovered exact victim subject counts in 12–14 queries has
+nothing left to invert. The `VULN-6` reproductions are converted to `HOLDS-16` guards per
+the suite's convention — details in the F-16 section below. **F-3, F-4 and F-6 remain the
+highest-severity items still open.**
 
 **Scope.** `src/core/privacy/release-gate.ts`, `src/core/privacy/k-anonymity.ts`,
 `src/core/privacy/differential-privacy.ts`, `src/core/consent.ts`, `src/core/identity.ts`,
@@ -74,7 +81,8 @@ Two other things changed shape rather than going away:
   binary-search a ladder boundary. **12–14 queries recover the victim's exact subject
   count**, verified exact for 317, 842, 1163 and 4471. This is the structural difference
   between generalisation and DP: DP degrades gracefully under composition, deterministic
-  generalisation does not degrade at all until it falls over.
+  generalisation does not degrade at all until it falls over. *(Fixed after this audit,
+  7 August 2026 — see the F-16 section for what landed and a residual it does not close.)*
 
 - **The ladder is still unusable below roughly 10,000 contributors** (F-11). Under Laplace,
   85% of published medians were exactly 0 or 1. Under the exponential mechanism nothing
@@ -127,12 +135,12 @@ Also verified as sound in this pass and newly guarded:
 | F-3 | Privacy budget keyed on attacker-supplied metadata | **High** | Yes | unchanged |
 | F-4 | Coarsening ladder multiplies ε over nested populations | **High** | Yes | partly mitigated |
 | F-6 | Suppression path is a free, exact, unbudgeted oracle | **High** | Yes | **relatively worse** |
-| F-16 | Count generalisation is invertible by an adaptive adversary | **High** | Yes | **new** |
+| F-16 | Count generalisation is invertible by an adaptive adversary | **High** | No | **fixed post-audit (7 Aug 2026)** |
 | F-11 | Ladder carries no information below ~10,000 contributors | **High (product)** | n/a | **reshaped** |
 | F-9 | k-anonymity thresholds caller-overridable with no floor | Medium | Yes | **harder to detect** |
 | F-12 | Jurisdiction self-declared, never cross-checked | Medium | Yes | unchanged |
 | F-13 | Redaction bypasses | Medium | Yes | unchanged |
-| F-16b | Passive ladder-crossing detection | Low | Yes | new (accepted concession) |
+| F-16b | Passive ladder-crossing detection | Low | No | **fixed post-audit (7 Aug 2026, side effect of F-16)** |
 | F-10R | Provenance stamp is unsigned and has no verifier | Low | Yes | residual |
 | F-17 | Quantile ε calibrated for bounded DP, not add/remove | Low | Unproven | new |
 | F-14 | Epoch rotation provides no forward secrecy | Low | Yes | unchanged |
@@ -372,6 +380,54 @@ suppressed queries.
 
 **Severity: High. New.** `src/core/privacy/release-gate.ts:59-72, 191-192`.
 
+> **Status update, 7 August 2026 — fixed as prescribed below, option 1.** `gateRelease`
+> now publishes `countBand(verdict.contributorCount, MIN_CONTRIBUTORS)` and
+> `countBand(verdict.subjectCount, MIN_SUBJECTS)` in place of `generaliseCount`'s
+> multi-rung ladder. `countBand(n, floor)` returns `` `≥${floor}` `` when `n >= floor`, `'0'`
+> otherwise — a single band, not a ladder. Every release that clears the public floor
+> publishes the identical string regardless of how large the true count grows, so there is
+> no second rung for an adaptive adversary to escalate to and no argument left for him to
+> move: the published value is a constant with respect to `n`. Re-running the original
+> attack's ladder-escalation algorithm against the fixed gate: it no longer even compiles a
+> meaningful comparison (a band is not a number), and degenerates to reporting `vhat = 0`
+> for all four victims (was exact recovery in 12–14 queries). The `VULN-6` reproductions
+> are converted to `HOLDS-16` (3 tests); `HOLDS-C1`/`HOLDS-C2` are updated to assert the
+> band property directly rather than a specific ladder shape, and still pass.
+>
+> Chose option 1 (k-threshold bands) over option 2 (`noisyCount` on a dedicated budget
+> line): it is the audit's stated preference ("the only option that is robust by
+> construction"), and nothing in the code argued otherwise — a dedicated `noisyCount`
+> budget line would still need to be generalised for presentation per the fix's own
+> ordering note, which reintroduces a ladder-shaped surface unless that ladder is *also*
+> collapsed to one band, at which point it is this fix with extra noise and an extra budget
+> line to account for.
+>
+> The bands are pinned to the fixed public constants `MIN_CONTRIBUTORS` / `MIN_SUBJECTS`,
+> not to `opts.minContributors` / `opts.minSubjects`. Those are caller-overridable with no
+> floor (F-9); if the band reflected the caller's actual (possibly weakened) threshold, a
+> k=1 override would publish `'≥1'` — announcing the override and dressing a marginal
+> release up as if it cleared the real bar. Pinned to the constants, an overridden release
+> either reads `'0'` (honest: it did not clear the publicly-stated floor) or blends in with
+> every compliant release. This is unchanged, still-live F-9 behaviour, not a new leak.
+>
+> **Residual, explicitly out of scope for this fix.** A single band removes the *published
+> number's* determinism, but the k-anonymity **suppression** step immediately upstream of
+> it (release vs. refuse) is itself still a deterministic function of an attacker-movable
+> count, and "did a release happen at all" is observable no matter what the release
+> contains. Measured: bisecting on release/refuse alone (no sybil ladder, no numeric
+> comparison — just the boolean) still finds *a* boundary in ~14 queries for the same four
+> victims. For victims above roughly `MIN_SUBJECTS × MAX_CONTRIBUTOR_SHARE` (≈170 subjects
+> at current constants) that boundary is the 34% dominance cap, not `MIN_SUBJECTS`, so the
+> old "boundary is a known public rung" assumption now produces a
+> nonsense (negative) guess rather than the victim's true count — verified for all four
+> audit victims, `HOLDS-16b`. Smaller victims sit at a boundary this fix does not move at
+> all: the `MIN_SUBJECTS` floor itself, which any k-anonymity gate must expose as a
+> pass/fail bit by definition. This is the same root cause as F-6 (still live, unfixed,
+> "a free, exact, unbudgeted oracle") viewed through a different door — F-16 closed the
+> channel through the *published number*; F-6 is the channel through the *suppression
+> decision* and needs its own fix (a coarse `shortfallBand` and a charge for refusals, per
+> its own Fix section), not a second pass on `countBand`.
+
 Assessed on the terms the code claims — generalisation, not differential privacy. It fails on
 those terms.
 
@@ -577,6 +633,13 @@ to a per-workspace allowlist or at minimum run them through `redactString`.
 ### F-16b — Passive ladder-crossing detection
 
 **Severity: Low. New, and an accepted concession in the code comments.**
+
+> **Status update, 7 August 2026 — fixed as a side effect of F-16.** With `countBand`
+> there is no multi-rung ladder left to cross: `watch(999)` and `watch(1000)` now publish
+> the identical `'≥500'`, as do `watch(2499)` and `watch(2500)`. The only crossing a
+> passive watcher can still observe is the initial `MIN_SUBJECTS` floor itself
+> (suppressed → `'≥500'`), which is inherent to having a k-anonymity floor at all, not a
+> rung-differencing leak — see the F-16 section's residual note. `HOLDS-16c`.
 
 Watching a cohort across periods discloses the exact period in which it crossed a rung:
 

@@ -113,8 +113,8 @@ describe('benchmarks', () => {
   const release: AggregateRelease = {
     cohort: { builder: 'lovable', vertical: 'b2b_saas', sizeBucket: '1k-10k', period: '2026-W30' },
     metric: 'activation_rate',
-    contributorCount: 42,
-    subjectCount: 18_400,
+    contributorCount: '≥10',
+    subjectCount: '≥500',
     percentiles: { p10: 0.06, p25: 0.12, p50: 0.22, p75: 0.34, p90: 0.48 },
     mean: 0.24,
     epsilonSpent: 0.1,
@@ -137,7 +137,7 @@ describe('benchmarks', () => {
     assert.equal(c.direction, 'behind');
     assert.ok(c.narrative.includes('14%'));
     assert.ok(c.narrative.includes('22%'));
-    assert.ok(c.narrative.includes('42 comparable apps'));
+    assert.ok(c.narrative.includes('≥10 comparable apps'));
     assert.ok(/worth about [\d,]+ more per month/.test(c.narrative), c.narrative);
   });
 

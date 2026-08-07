@@ -20,7 +20,13 @@
 
 import { createHash } from 'node:crypto';
 import type { AggregateRelease, CohortKey, WorkspaceObservation } from '../types.ts';
-import { checkKAnonymity, explainSuppression, type KAnonymityVerdict } from './k-anonymity.ts';
+import {
+  checkKAnonymity,
+  explainSuppression,
+  MIN_CONTRIBUTORS,
+  MIN_SUBJECTS,
+  type KAnonymityVerdict,
+} from './k-anonymity.ts';
 import {
   DEFAULT_EPSILON_PER_QUERY,
   exponentialQuantile,
@@ -53,23 +59,25 @@ export function cohortKeyString(c: CohortKey): string {
 }
 
 /**
- * Public ladder used to generalise published counts. Fixed and public — a buyer can read it
- * here, which is the point: a published figure of 250 means "somewhere in [250, 500)",
- * and nothing finer is ever disclosed.
+ * Publish only that a count cleared its k-anonymity floor, never the count itself (F-16).
+ *
+ * The prior fix (`generaliseCount`, removed) snapped published figures down to a fixed
+ * public ladder of rungs. That killed simple differencing but not an adaptive adversary:
+ * generalisation is a *deterministic* function of the true count, the ladder is public,
+ * and an attacker who contributes to the cohort controls the function's argument — so he
+ * can binary-search a rung boundary and read the crossing point off the published figure.
+ * Verified: 12-14 adaptive queries recovered a victim's exact subject count, exactly,
+ * every time.
+ *
+ * A single band removes the ladder rather than coarsening it: above `floor` the published
+ * value is a constant with respect to `n`, so there is no rung left for an adaptive
+ * adversary to search for. Callers must pass the fixed public constants
+ * (`MIN_CONTRIBUTORS` / `MIN_SUBJECTS`), not `opts.minContributors` / `opts.minSubjects` —
+ * those are caller-overridable with no floor (F-9), and a band computed against a
+ * weakened override would announce the override rather than absorb it.
  */
-const COUNT_LADDER = [
-  10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10_000, 25_000, 50_000, 100_000, 250_000,
-  500_000, 1_000_000,
-] as const;
-
-/** Snap a count down to the public ladder. Values below the floor report 0. */
-export function generaliseCount(n: number): number {
-  let out = 0;
-  for (const step of COUNT_LADDER) {
-    if (n >= step) out = step;
-    else break;
-  }
-  return out;
+export function countBand(n: number, floor: number): string {
+  return n >= floor ? `≥${floor}` : '0';
 }
 
 /**
@@ -224,23 +232,27 @@ export function gateRelease(
     metric.hi,
   );
 
-  // Thresholds are decided on the exact counts; the *published* counts are generalised
-  // down to a public ladder. Exact counts let a buyer difference two releases and recover
-  // one workspace's subject count precisely — the headline way an "aggregate" leaks an
-  // individual contributor.
-  //
-  // Be precise about what this is: generalisation, not differential privacy. Laplace on a
-  // count at this budget is useless — at eps/6 = 0.017 the scale is 60, which turned a
-  // true 25 contributors into a published 111. Snapping to a coarse public ladder instead
-  // keeps the figure usable and means the common case (one workspace joins or leaves)
-  // does not move the published value at all. What it concedes is that a boundary
-  // crossing is observable; that is a bounded, much smaller leak than an exact count, and
-  // the ε budget still caps how many times a cohort can be asked.
+  // Thresholds are decided on the exact counts; what's *published* is only whether each
+  // count cleared its floor (F-16). Exact counts let a buyer difference two releases and
+  // recover one workspace's subject count precisely — the headline way an "aggregate"
+  // leaks an individual contributor. A deterministic multi-rung ladder closed that but
+  // opened a worse channel: an attacker who contributes to the cohort can move the true
+  // count and binary-search a rung boundary, which recovered exact victim counts in
+  // 12-14 queries. A single band carries no information beyond "the gate did not refuse
+  // this release" — which the existence of a release already discloses — so there is no
+  // boundary left for an adaptive adversary to find.
   const release: AggregateRelease = {
     cohort,
     metric: metric.name,
-    contributorCount: generaliseCount(verdict.contributorCount),
-    subjectCount: generaliseCount(verdict.subjectCount),
+    // Bands are pinned to the *public* constants, not `opts.minContributors` /
+    // `opts.minSubjects` (F-9: those are caller-overridable with no floor). Otherwise a
+    // caller who weakens the threshold would have that weakening announced in the band
+    // itself — e.g. a k=1 override publishing '≥1' — which both leaks the override and
+    // dresses a marginal release up as if it cleared the real bar. Pinned to the
+    // constants, an overridden release either reads '0' (honest: it did not clear the
+    // publicly-stated floor) or blends in with every compliant release at '≥10'/'≥500'.
+    contributorCount: countBand(verdict.contributorCount, MIN_CONTRIBUTORS),
+    subjectCount: countBand(verdict.subjectCount, MIN_SUBJECTS),
     percentiles: {
       p10: ladder[0]!,
       p25: ladder[1]!,

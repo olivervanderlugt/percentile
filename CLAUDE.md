@@ -72,8 +72,9 @@ Read the header comment before editing.
 - `docs/11-privacy-audit.md` — red-team findings and the recommended order of work.
   **Start here.** F-2 is fixed (per-subject `coop_licensing` now gates the release path,
   6 Aug 2026). F-8 is fixed (the gate collapses to one value per workspace before the
-  noise mechanisms, 7 Aug 2026). F-16 — stop publishing a deterministic function of an
-  attacker-movable count — is the next thing to build.
+  noise mechanisms, 7 Aug 2026). F-16 is fixed (published counts are a single
+  k-threshold band, `countBand`, not a deterministic ladder, 7 Aug 2026). F-3, F-4 and
+  F-6 remain the highest-severity items still open — see the findings table for order.
 - `docs/10-legal-review.md` — seven blocking items before any data licence.
 - `docs/04-data-governance.md` — the legal design, including an explicit section on what
   the design does *not* yet guarantee.

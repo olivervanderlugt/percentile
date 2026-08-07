@@ -140,10 +140,16 @@ export interface WorkspaceObservation {
 export interface AggregateRelease {
   cohort: CohortKey;
   metric: string;
-  /** Number of distinct workspaces contributing. Must clear the k threshold. */
-  contributorCount: number;
-  /** Total distinct subjects behind the aggregate. Must clear the subject threshold. */
-  subjectCount: number;
+  /**
+   * Whether the cohort cleared its contributor floor, published as a band ('≥10') rather
+   * than a count. A buyer needs to know the cohort cleared the bar, not its exact size —
+   * publishing the exact count as a deterministic function of itself let an attacker who
+   * contributes to the cohort binary-search a ladder boundary and recover a victim's exact
+   * subject count in 12-14 adaptive queries (F-16, docs/11-privacy-audit.md).
+   */
+  contributorCount: string;
+  /** Whether the cohort cleared its subject floor, published as a band ('≥500'). See above. */
+  subjectCount: string;
   percentiles: { p10: number; p25: number; p50: number; p75: number; p90: number };
   mean: number;
   /** Privacy budget actually spent producing this release. */
