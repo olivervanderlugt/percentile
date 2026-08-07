@@ -18,13 +18,20 @@ either noise mechanism runs, and asserts one row per contributor against the k-a
 verdict. The `VULN-4` reproductions are converted to `HOLDS-12` guards per the suite's
 convention — details in the F-8 section below.
 
-**Update, 7 August 2026 — F-16 is fixed.** `gateRelease` now publishes `countBand(n, floor)`
-— a single k-threshold band (`'≥10'` / `'≥500'`) — instead of `generaliseCount(n)`'s
-multi-rung ladder. There is no second rung for an adaptive adversary to escalate to, so the
-binary-search attack that recovered exact victim subject counts in 12–14 queries has
-nothing left to invert. The `VULN-6` reproductions are converted to `HOLDS-16` guards per
-the suite's convention — details in the F-16 section below. **F-3, F-4 and F-6 remain the
-highest-severity items still open.**
+**Update, 7 August 2026 — F-16 is fixed, narrowly.** `gateRelease` now publishes
+`countBand(n, floor)` — a single k-threshold band (`'≥10'` / `'≥500'`) — instead of
+`generaliseCount(n)`'s multi-rung ladder. The *published number* is now a constant with
+respect to the true count, so the original binary-search attack (bisect on the published
+value, escalate through rungs) has nothing left to invert; the `VULN-6` reproductions are
+converted to `HOLDS-16` guards. The refusal explanation's one-query shortfall leak
+(`HOLDS-F6`, F-6's territory) was also closed opportunistically. **What is not fixed, found
+and verified while checking this round: the k-anonimity release/refuse decision itself is
+still a deterministic, public-constant-invertible oracle** — bisecting the bare
+release/refuse boolean and inverting the public `MAX_CONTRIBUTOR_SHARE` recovers an exact
+victim count in 14–15 queries, same four audit victims, no published number or verdict
+field required. That is F-6's root cause, not F-16's, and is recorded as a KNOWN-OPEN
+`VULN-5` test rather than claimed fixed. Details in the F-16 and F-6 sections below.
+**F-3, F-4 and F-6 remain the highest-severity items still open.**
 
 **Scope.** `src/core/privacy/release-gate.ts`, `src/core/privacy/k-anonymity.ts`,
 `src/core/privacy/differential-privacy.ts`, `src/core/consent.ts`, `src/core/identity.ts`,
@@ -346,6 +353,20 @@ make `narrowestReleasableCohort`'s selection binding: release at most one rung p
 **Severity: High. Unchanged in absolute terms, relatively worse.**
 `src/core/privacy/release-gate.ts:117-124`, `src/core/privacy/k-anonymity.ts:67-96, 102`.
 
+> **Status update, 7 August 2026 — one bullet of four fixed, opportunistically, while
+> fixing F-16.** "Prose alone suffices" (second bullet below) is closed:
+> `explainSuppression` now interpolates `shortfallBand(verdict.shortfall)` instead of the
+> integer, so the exact-shortfall-from-prose inversion no longer works — verified,
+> `HOLDS-F6` in `test/adversarial.test.ts`. The other three bullets are **untouched and
+> still exact**: `out.verdict.contributorCount`/`subjectCount` (first bullet), the
+> dominance-formula recovery from `verdict.shortfall` (third bullet), and the zero-budget
+> probing (fourth bullet) all still work exactly as measured below. A stronger variant of
+> the second bullet was also found and left deliberately unfixed: bisecting the bare
+> release/refuse boolean (reading neither `verdict` nor `explanation`) and inverting the
+> public `MAX_CONTRIBUTOR_SHARE` constant recovers an exact victim subject count in
+> 14–15 queries — see F-16's residual note for the numbers. Closing that, and the other
+> three still-exact bullets, is this Fix section in full, not attempted here.
+
 Gate order is k-anonymity (step 2) then budget (step 3), so a refusal never touches the
 budget. The refusal carries exact `contributorCount`, exact `subjectCount` and an exact
 `shortfall`, and `explainSuppression` renders the shortfall into prose that
@@ -366,7 +387,8 @@ Confirmed, all unchanged from the first pass:
   to ±3**. Verified: recovered 900 from a true 900.
 - 200 consecutive probes spent **ε = 0.0**; `remaining()` still 1.0.
 
-**Tests:** `VULN-5` (4).
+**Tests:** `VULN-5` (4 vuln, including the new boundary-bisection variant added with F-16;
+1 holds — `HOLDS-F6`, the prose-inversion sub-case).
 
 **Fix.** In `src/core/privacy/k-anonymity.ts`, drop `contributorCount` / `subjectCount` from
 the `ok: false` variant of `KAnonymityVerdict` and return a coarse band
@@ -410,23 +432,49 @@ suppressed queries.
 > either reads `'0'` (honest: it did not clear the publicly-stated floor) or blends in with
 > every compliant release. This is unchanged, still-live F-9 behaviour, not a new leak.
 >
-> **Residual, explicitly out of scope for this fix.** A single band removes the *published
-> number's* determinism, but the k-anonymity **suppression** step immediately upstream of
-> it (release vs. refuse) is itself still a deterministic function of an attacker-movable
-> count, and "did a release happen at all" is observable no matter what the release
-> contains. Measured: bisecting on release/refuse alone (no sybil ladder, no numeric
-> comparison — just the boolean) still finds *a* boundary in ~14 queries for the same four
-> victims. For victims above roughly `MIN_SUBJECTS × MAX_CONTRIBUTOR_SHARE` (≈170 subjects
-> at current constants) that boundary is the 34% dominance cap, not `MIN_SUBJECTS`, so the
-> old "boundary is a known public rung" assumption now produces a
-> nonsense (negative) guess rather than the victim's true count — verified for all four
-> audit victims, `HOLDS-16b`. Smaller victims sit at a boundary this fix does not move at
-> all: the `MIN_SUBJECTS` floor itself, which any k-anonymity gate must expose as a
-> pass/fail bit by definition. This is the same root cause as F-6 (still live, unfixed,
-> "a free, exact, unbudgeted oracle") viewed through a different door — F-16 closed the
-> channel through the *published number*; F-6 is the channel through the *suppression
-> decision* and needs its own fix (a coarse `shortfallBand` and a charge for refusals, per
-> its own Fix section), not a second pass on `countBand`.
+> Also closed while fixing F-16, though it is properly F-6's territory: the refusal
+> explanation used to interpolate `verdict.shortfall` verbatim, so `MIN_SUBJECTS` (public)
+> plus one visible integer was a **one-query exact disclosure** — 12 one-subject sybils
+> plus a 361-subject target got back *"needs 127 more end users"*, which inverts exactly.
+> `explainSuppression` now interpolates `shortfallBand(verdict.shortfall)`
+> (`'a few' | 'several' | 'many'`) instead of the integer. `HOLDS-F6` (in the `VULN-5`
+> block). `KAnonymityVerdict.shortfall` itself is still exact — this fixes the string that
+> reaches the wire (`src/api/server.ts` forwards `explanation`, never `verdict`), not the
+> internal type.
+>
+> **Residual, verified still open, NOT fixed by this change.** A single band removes the
+> *published number's* determinism, but the k-anonymity **suppression** step immediately
+> upstream of it (release vs. refuse) is itself still a deterministic function of an
+> attacker-movable count, and "did a release happen at all" is observable no matter what a
+> release contains or a refusal says — no `verdict`, no `explanation`, not even the
+> published band is needed. Measured (checker-verified against this fix, not merely
+> estimated): bisecting the bare release/refuse boolean and inverting the **public**
+> `MAX_CONTRIBUTOR_SHARE` constant (0.34, `k-anonymity.ts`) — `vhat = round(0.34 × S* /
+> 0.66)` where `S*` is the boundary — recovers **every one of the four audit victims
+> exactly**:
+>
+> | victim | boundary `S*` found | queries | `vhat` | exact? |
+> |---|---|---|---|---|
+> | 317 | 616 | 14 | 317 | yes |
+> | 842 | 1635 | 15 | 842 | yes |
+> | 1163 | 2258 | 14 | 1163 | yes |
+> | 4471 | 8679 | 15 | 4471 | yes |
+>
+> An earlier version of this note claimed the boundary-inversion attack failed or produced
+> a nonsense guess. That was wrong: it assumed the boundary an adversary finds is always
+> `MIN_SUBJECTS`, when for any victim above roughly `MIN_SUBJECTS × MAX_CONTRIBUTOR_SHARE`
+> (≈170 subjects at current constants) the actual, and *also public*, binding constraint is
+> the 34% dominance cap — inverting the correct constant recovers the count exactly, not
+> approximately. The false guard that made this claim has been deleted from the test suite
+> rather than left passing on a wrong premise; the attack now lives as an explicitly
+> KNOWN-OPEN `VULN-5` test (suite convention: `VULN-n` passes *because* the attack works).
+> This is F-6's root cause (the suppression **decision** is a free, exact, unbudgeted
+> oracle over a public constant) wearing F-16's clothes — F-16 closed the channel through
+> the *published number* and the *refusal prose*; F-6 is the channel through the
+> *suppression decision itself* and needs its own fix (drop the exact fields from the
+> `ok: false` verdict, stop returning `verdict` on the refusal path, budget or rate-limit
+> suppressed queries — see F-6's Fix section), not a further pass on `countBand` or
+> `shortfallBand`.
 
 Assessed on the terms the code claims — generalisation, not differential privacy. It fails on
 those terms.
@@ -569,11 +617,13 @@ single-rung comparison, so both are facts in the suite rather than opinions here
 maxContributorShare: 1 }` still releases **one app's data over three people** with a full
 provenance stamp.
 
-Count generalisation made this *harder* to spot from the outside. A k=1 release now publishes
-`contributorCount: 0` rather than `1`, and every cohort between 10 and 24 contributors
-publishes the identical `10` — so the published counts no longer distinguish a compliant
-release from a marginal one. The thresholds are now inside the provenance preimage, but only
-as opaque bytes, and no verifier exists to check them against policy (F-10R).
+Count generalisation made this *harder* to spot from the outside, and F-16's band fix
+(7 August 2026) preserves that property rather than reverting it: a k=1 release now
+publishes `contributorCount: '0'` rather than `'1'`, and every cohort between 10 and 24
+contributors publishes the identical `'≥10'` — so the published counts still cannot
+distinguish a compliant release from a marginal one. The thresholds are now inside the
+provenance preimage, but only as opaque bytes, and no verifier exists to check them against
+policy (F-10R).
 
 Mitigant: `src/api/server.ts:206` passes no overrides, and `epsilonPerQuery` is still capped
 by the remaining budget.
@@ -639,7 +689,7 @@ to a per-workspace allowlist or at minimum run them through `redactString`.
 > the identical `'≥500'`, as do `watch(2499)` and `watch(2500)`. The only crossing a
 > passive watcher can still observe is the initial `MIN_SUBJECTS` floor itself
 > (suppressed → `'≥500'`), which is inherent to having a k-anonymity floor at all, not a
-> rung-differencing leak — see the F-16 section's residual note. `HOLDS-16c`.
+> rung-differencing leak — see the F-16 section's residual note. `HOLDS-16b`.
 
 Watching a cohort across periods discloses the exact period in which it crossed a rung:
 
