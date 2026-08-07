@@ -26,14 +26,29 @@
  *                           percentile readout (HOLDS-S*), naive count differencing
  *                           (HOLDS-C1), the provenance stamp (HOLDS-P1); third pass — the
  *                           consent bypass, F-2: the release path counted a workspace
- *                           toggle instead of per-subject coop_licensing (HOLDS-11); and
+ *                           toggle instead of per-subject coop_licensing (HOLDS-11);
  *                           fourth pass — the row-stuffing DP violation, F-8: the gate now
  *                           collapses to one value per workspace before the noise
- *                           mechanisms (HOLDS-12).
- *   STILL LIVE            : VULN-3, VULN-3b, VULN-5, VULN-8, VULN-9, VULN-11..13.
- *   NEW / RESHAPED        : VULN-6 is an adaptive break of count generalisation; VULN-9 is
- *                           the first pass's commercial problem with a completely
- *                           different signature.
+ *                           mechanisms (HOLDS-12); fifth pass — the adaptive count break,
+ *                           F-16: published counts are now a single k-threshold band
+ *                           ('≥10' / '≥500'), not a deterministic ladder, so a search over
+ *                           the published VALUE has nothing to invert (HOLDS-16); and one
+ *                           slice of F-6 taken opportunistically while fixing F-16: the
+ *                           refusal explanation no longer inverts to an exact count in one
+ *                           query (`HOLDS-F6`, in the `VULN-5` block — named apart from
+ *                           the generic `HOLDS-1..12` sequence to avoid colliding with the
+ *                           existing `HOLDS-6` consent-ledger guard below).
+ *   STILL LIVE            : VULN-3, VULN-3b, VULN-5 (mostly — see HOLDS-F6 above for the
+ *                           one closed sub-case), VULN-8, VULN-9, VULN-11..13. VULN-5 also
+ *                           gained a new, deliberately-not-fixed test: bisecting the bare
+ *                           release/refuse boundary (not the published band, not the
+ *                           explanation) and inverting the public `MAX_CONTRIBUTOR_SHARE`
+ *                           constant still recovers an exact victim count. That is F-6's
+ *                           root cause — the suppression DECISION, not the published
+ *                           number — and F-16 does not and cannot fix it by changing what
+ *                           a successful release publishes.
+ *   NEW / RESHAPED        : VULN-9 is the first pass's commercial problem with a
+ *                           completely different signature.
  * ---------------------------------------------------------------------------
  */
 
@@ -43,12 +58,18 @@ import assert from 'node:assert/strict';
 import {
   gateRelease,
   cohortKeyString,
-  generaliseCount,
+  countBand,
   MAX_ROWS_PER_CONTRIBUTOR,
   type MetricSpec,
 } from '../src/core/privacy/release-gate.ts';
 import { PrivacyBudget, exponentialQuantile } from '../src/core/privacy/differential-privacy.ts';
-import { checkKAnonymity, explainSuppression } from '../src/core/privacy/k-anonymity.ts';
+import {
+  checkKAnonymity,
+  explainSuppression,
+  MAX_CONTRIBUTOR_SHARE,
+  MIN_CONTRIBUTORS,
+  MIN_SUBJECTS,
+} from '../src/core/privacy/k-anonymity.ts';
 import { ConsentLedger } from '../src/core/consent.ts';
 import { ingest } from '../src/core/ingest.ts';
 import { redactProperties } from '../src/core/redaction.ts';
@@ -383,14 +404,16 @@ describe('VULN-3b: every rung of the coarsening ladder still gets its own full e
     }
   });
 
-  test('HOLDS-C0: generalisation blunted the rung-differencing lattice', () => {
+  test('HOLDS-C0: bands collapse every rung of the coarsening ladder to the same figure', () => {
+    // True totals are 1600 / 2600 / 3800 / 5200 — previously published verbatim, then
+    // (pre-F-16) generalised to four ladder rungs of which two collided. Since F-16, every
+    // rung that clears the public floor publishes the identical band: there is no rung
+    // information left in the lattice at all, not just a partial collision.
     const rungs = coarsen(target);
     const counts = rungs.map((rung) =>
       mustRelease(world.filter((o) => matchesCohort(o.cohort, rung)), rung.cohort).subjectCount,
     );
-    // True totals are 1600 / 2600 / 3800 / 5200 — previously published verbatim.
-    assert.deepEqual(counts, [1000, 2500, 2500, 5000]);
-    assert.equal(counts[1], counts[2], 'two adjacent rungs now collide, disclosing nothing');
+    assert.deepEqual(counts, ['≥500', '≥500', '≥500', '≥500']);
   });
 });
 
@@ -501,12 +524,24 @@ describe('HOLDS-12: one value per workspace — row stuffing is dead (was VULN-4
 
 describe('VULN-5: refusals leak exact counts and cost zero epsilon', () => {
   /**
-   * Untouched by the fixes, and the gap has widened: released counts are now generalised
-   * to a coarse public ladder (10, 25, 50, ...) while *refused* cohorts still return exact
-   * `contributorCount`, exact `subjectCount` and an exact `shortfall`, for free, forever.
+   * Mostly untouched by the fixes, and the gap had widened: released counts are now
+   * generalised to a band (F-16) while *refused* cohorts still return exact
+   * `contributorCount`, exact `subjectCount` and an exact `shortfall`, for free, forever,
+   * via `out.verdict` — which never reaches the wire (`src/api/server.ts` only forwards
+   * `reason` and `explanation` on refusal), but is exact and free to any internal or
+   * future caller.
    *
-   * The sub-k region — the region k-anonymity exists to protect — is now strictly more
-   * informative than the super-k region by a wide margin.
+   * One specific leak — the *explanation string*, which does reach the wire — is fixed
+   * below (`HOLDS-F6`, landed while fixing F-16's checker round; named apart from the
+   * generic `HOLDS-1..12` sequence — `HOLDS-6` there is already the consent-ledger
+   * rewrite-detection guard). The rest of this finding
+   * is unchanged and still live: `verdict.subjectCount`/`contributorCount` are exact, the
+   * dominance-shortfall formula still inverts the largest contributor's count from
+   * `verdict` fields, sub-k probing is still free, and — new — an adversary who cannot
+   * read `verdict` at all can still bisect the release/refuse boundary itself and invert
+   * the public dominance cap to an exact count (see the last test below). None of that is
+   * F-16's to fix; it is F-6's root cause (the suppression decision is a deterministic,
+   * unbudgeted function of an attacker-movable count) recorded in docs/11.
    */
   test('VULN: a refusal reveals a single rival workspace\'s exact subject count', () => {
     const out = gateRelease(COHORT, METRIC, [obs('rival', 0.5, 137)], () => true, 'head', {
@@ -518,10 +553,13 @@ describe('VULN-5: refusals leak exact counts and cost zero epsilon', () => {
     assert.equal(out.verdict?.contributorCount, 1);
   });
 
-  test('VULN: the human-readable explanation alone recovers the exact subject count', () => {
-    // Sybils carry one subject each — since F-2's fix a zero-subject workspace no longer
-    // counts as a contributor, so the attacker pays 12 subjects to clear that check and
-    // subtracts them again afterwards. The oracle itself is untouched.
+  test('HOLDS-F6: the human-readable explanation no longer inverts to an exact count (was VULN-5)', () => {
+    // Was: sybils carry one subject each — since F-2's fix a zero-subject workspace no
+    // longer counts as a contributor, so the attacker pays 12 subjects to clear that check
+    // and subtracts them again afterwards — then reads the exact shortfall straight out of
+    // the prose. Fixed alongside F-16: `explainSuppression` now interpolates
+    // `shortfallBand(verdict.shortfall)` ('a few' | 'several' | 'many'), not the integer,
+    // so there is no digit combining with the public `MIN_SUBJECTS` floor to invert.
     const many = Array.from({ length: 12 }, (_, i) => obs(`w${i}`, 0.3, 1));
     many.push(obs('target', 0.3, 361));
     const out = gateRelease(COHORT, METRIC, many, () => true, 'head', {
@@ -529,11 +567,14 @@ describe('VULN-5: refusals leak exact counts and cost zero epsilon', () => {
     });
     assert.equal(out.released, false);
     if (out.released) return;
-    const shortfall = Number(/needs (\d+) more/.exec(out.explanation)?.[1]);
-    assert.equal(500 - shortfall - 12, 361, 'the in-product prose is an exact count disclosure');
+    assert.doesNotMatch(out.explanation, /\d/, 'no digit survives in the in-product prose');
+    // True shortfall is 500 - (12 + 361) = 127, banded to 'many'.
+    assert.match(out.explanation, /many more end users/);
   });
 
   test('VULN: the dominance shortfall discloses the largest contributor\'s subject count', () => {
+    // Unaffected by the explanation fix above: this reads `verdict.shortfall` and
+    // `verdict.subjectCount` directly, not the banded prose.
     const list = [
       ...Array.from({ length: 9 }, (_, i) => obs(`w${i}`, 0.3, 60)),
       obs('whale', 0.5, 900),
@@ -563,6 +604,48 @@ describe('VULN-5: refusals leak exact counts and cost zero epsilon', () => {
     assert.equal(budget.spent(key), 0, '200 exact disclosures for epsilon = 0');
     assert.equal(budget.remaining(key), 1.0);
   });
+
+  test('VULN: bisecting the bare release/refuse boundary inverts the public dominance cap to an exact count', () => {
+    // KNOWN-OPEN, deliberately not fixed here. This is F-6's root cause wearing F-16's
+    // clothes: the *published number* is now a non-invertible band (F-16, fixed), and the
+    // one-query prose leak is closed (HOLDS-F6, above) — but the release/refuse DECISION
+    // itself is still a deterministic function of an attacker-movable count, and that
+    // single bit is observable no matter what a successful release contains or a refusal
+    // says. An attacker never needs to read `verdict` or `explanation` at all: bisect for
+    // the smallest S at which ANY release happens (`out.released`), then invert
+    // `MAX_CONTRIBUTOR_SHARE` — public, `k-anonymity.ts` — directly against the boundary:
+    // vhat = round(share * S* / (1 - share)). Exact for every victim in the original F-16
+    // writeup, ~14-15 queries. Fixing this is F-6's fix (drop the exact fields from the
+    // `ok: false` verdict, stop returning `verdict` on refusal, budget/rate-limit
+    // suppressed queries), tracked separately in docs/11.
+    function probeReleased(sybilSubjects: number, victim: number): boolean {
+      const list: WorkspaceObservation[] = [];
+      const base = Math.floor(sybilSubjects / 200);
+      const rem = sybilSubjects % 200;
+      for (let i = 0; i < 200; i++) list.push(obs(`s${i}`, 0.5, base + (i < rem ? 1 : 0)));
+      list.push(obs('victim', 0.5, victim));
+      return gateRelease(COHORT, METRIC, list, () => true, 'head', { budget: new PrivacyBudget() })
+        .released;
+    }
+
+    for (const victim of [317, 842, 1163, 4471]) {
+      let lo = 0;
+      let hi = 20_000;
+      let queries = 0;
+      while (hi - lo > 1) {
+        const mid = Math.floor((lo + hi) / 2);
+        queries++;
+        if (probeReleased(mid, victim)) hi = mid;
+        else lo = mid;
+      }
+      const vhat = Math.round((MAX_CONTRIBUTOR_SHARE * hi) / (1 - MAX_CONTRIBUTOR_SHARE));
+      assert.equal(
+        vhat,
+        victim,
+        `victim ${victim} recovered exactly as ${vhat} in ${queries} queries — F-6, not fixed by F-16`,
+      );
+    }
+  });
 });
 
 // ===========================================================================
@@ -575,8 +658,9 @@ describe('HOLDS-C: count generalisation killed the naive differencing attack', (
    * two releases whose populations differed by one workspace disclosed that workspace's
    * subject count to the person (verified: 317).
    *
-   * `generaliseCount` now snaps published figures down to a public ladder. A single
-   * workspace joining or leaving is invisible unless it happens to straddle a rung.
+   * The ladder that fixed this (`generaliseCount`) was itself broken by an adaptive
+   * adversary — see HOLDS-16, which replaced it with `countBand`. These guards still hold
+   * under the replacement.
    */
   test('HOLDS-C1: adding one 317-subject workspace no longer moves the published figure', () => {
     const base = Array.from({ length: 40 }, (_, i) => obs(`w${i}`, 0.3 + i * 0.01, 40));
@@ -585,41 +669,57 @@ describe('HOLDS-C: count generalisation killed the naive differencing attack', (
     const before = mustRelease(base);
     const after = mustRelease(withRival, { ...COHORT, period: '2026-W31' });
 
-    assert.equal(before.subjectCount, 1000, 'true 1600 -> published 1000');
-    assert.equal(after.subjectCount, 1000, 'true 1917 -> published 1000');
-    assert.equal(after.subjectCount - before.subjectCount, 0, 'the difference discloses nothing');
+    assert.equal(before.subjectCount, '≥500', 'true 1600 -> published >=500');
+    assert.equal(after.subjectCount, '≥500', 'true 1917 -> published >=500');
+    assert.equal(after.subjectCount, before.subjectCount, 'the difference discloses nothing');
     assert.equal(after.contributorCount, before.contributorCount);
   });
 
-  test('HOLDS-C2: the ladder is coarse and monotone, and floors below 10 to zero', () => {
+  test('HOLDS-C2: countBand is a floor check, not a ladder', () => {
     assert.deepEqual(
-      [9, 10, 24, 25, 499, 500, 999, 1000, 2499, 2500].map(generaliseCount),
-      [0, 10, 10, 25, 250, 500, 500, 1000, 1000, 2500],
+      [9, 10, 24, 25, 499, 500, 999, 1000, 2499, 2_500_000].map((n) => countBand(n, 10)),
+      ['0', '≥10', '≥10', '≥10', '≥10', '≥10', '≥10', '≥10', '≥10', '≥10'],
+      'every value above the floor publishes the identical band, regardless of scale',
     );
   });
 });
 
-describe('VULN-6: generalisation is fully invertible by an adversary who can shape the cohort', () => {
+describe('HOLDS-16: count bands are not invertible by an adaptive adversary (was VULN-6)', () => {
   /**
-   * This is the attack `generaliseCount` has to survive to be worth anything, and it does
-   * not. Generalisation is deterministic: the published figure is a known function of the
-   * true count. An attacker who contributes to the cohort controls the argument to that
-   * function, so he can binary-search a ladder boundary until it brackets the victim.
+   * Was VULN-6, the headline finding of the second re-audit pass: `generaliseCount` snapped
+   * published figures down to a fixed public ladder, which killed simple differencing but
+   * not an adaptive adversary. Generalisation was deterministic and the ladder was public,
+   * so an attacker who contributes to the cohort could move the true count and
+   * binary-search a rung boundary. Verified against the un-fixed gate: 12-14 adaptive
+   * queries recovered a victim's exact subject count, exactly, for 317, 842, 1163 and 4471.
    *
-   * Setup: 200 sybil workspaces whose subject counts the attacker sets exactly, plus one
-   * honest victim with unknown subject count v. Published subjectCount is
-   * `generaliseCount(S + v)`. The attacker finds the smallest S for which the published
-   * figure reaches ladder rung L, and then v = L - S. Every probe needs a fresh budget,
-   * which VULN-3 supplies without limit.
+   * Fixed 7 Aug 2026: `release-gate.ts` publishes `countBand(n, floor)` instead of
+   * `generaliseCount(n)` — a single band ('≥10' contributors / '≥500' subjects) instead of
+   * a multi-rung ladder. Every release that clears the floor publishes the identical
+   * string no matter how large the true count grows, so there is no second rung for an
+   * escalating search to find and no argument left for the attacker to move: the published
+   * value is now a constant with respect to n, not a function of it.
    *
-   * This is the structural difference between generalisation and differential privacy:
-   * DP degrades gracefully under composition, deterministic generalisation does not degrade
-   * at all — it simply falls over once the adversary can move the input.
+   * These guards re-run the original attack, updated only to interpret a band correctly
+   * (a band is not a number the old `published >= L` comparison can be applied to at all —
+   * every comparison silently returns false, which is itself a sign the old algorithm no
+   * longer has a target). HOLDS-C1/C2 are the controls: the properties count generalisation
+   * was meant to hold still hold, and now do so without a ladder to invert.
+   *
+   * What this block does NOT claim: the k-anonymity release/refuse DECISION is untouched
+   * by this fix and is still a deterministic function of an attacker-movable count. An
+   * adversary who bisects that bare boolean (not the published band, not the explanation)
+   * and inverts the public `MAX_CONTRIBUTOR_SHARE` constant still recovers every one of
+   * these victims exactly — that attack lives in `VULN-5` as a KNOWN-OPEN test, because it
+   * is F-6's root cause (the suppression step is a free, exact, unbudgeted oracle), not
+   * F-16's. An earlier version of this file had a guard here that assumed the boundary
+   * meant `MIN_SUBJECTS` and asserted the attack failed; that assumption was wrong and the
+   * guard was deleted rather than left passing on a false premise.
    */
   const LADDER = [10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10_000, 25_000, 50_000];
 
   /** Publish subjectCount for a cohort of 200 attacker-controlled sybils plus the victim. */
-  function probe(sybilSubjects: number, victim: number): number | null {
+  function probe(sybilSubjects: number, victim: number): string | null {
     const list: WorkspaceObservation[] = [];
     const base = Math.floor(sybilSubjects / 200);
     const rem = sybilSubjects % 200;
@@ -631,46 +731,46 @@ describe('VULN-6: generalisation is fully invertible by an adversary who can sha
     return out.released ? out.release.subjectCount : null;
   }
 
-  function recover(victim: number): { vhat: number; queries: number; boundary: number } {
+  /**
+   * The original algorithm, run unchanged against the fixed gate. It still compiles and
+   * still executes — `published >= L` just compares a band string to a number, which
+   * JavaScript coerces to `NaN >= L`, always false. The search degenerates to "walk lo up
+   * to hi - 1 and stop", so it always reports vhat = L - hi = 0.
+   */
+  function recoverOriginalAlgorithm(victim: number): { vhat: number; queries: number } {
     let queries = 0;
     for (const L of LADDER) {
-      // The boundary must sit high enough that the victim stays inside the 34% cap.
       if (L < 3 * victim) continue;
       let lo = 0;
       let hi = L;
-      let feasible = true;
       while (hi - lo > 1) {
         const mid = Math.floor((lo + hi) / 2);
         queries++;
         const published = probe(mid, victim);
-        if (published === null) {
-          feasible = false;
-          break;
-        }
+        if (published === null) break;
+        // @ts-expect-error -- reproducing the original (now-nonsensical) comparison on purpose.
         if (published >= L) hi = mid;
         else lo = mid;
       }
-      if (feasible) return { vhat: L - hi, queries, boundary: L };
+      return { vhat: L - hi, queries };
     }
-    return { vhat: -1, queries, boundary: -1 };
+    return { vhat: -1, queries };
   }
 
-  test('VULN: ~13 adaptive queries recover the victim\'s EXACT subject count', () => {
+  test('HOLDS-16a: the original ladder-escalation algorithm no longer recovers anything', () => {
     for (const victim of [317, 842, 1163, 4471]) {
-      const r = recover(victim);
-      assert.equal(
-        r.vhat,
-        victim,
-        `victim ${victim} recovered as ${r.vhat} in ${r.queries} queries at rung ${r.boundary}`,
-      );
-      assert.ok(r.queries <= 16, `${r.queries} queries is still trivially cheap`);
+      const r = recoverOriginalAlgorithm(victim);
+      assert.notEqual(r.vhat, victim, `victim ${victim} must not be recoverable via the dead ladder API`);
+      assert.equal(r.vhat, 0, 'the degenerate comparison always reports 0, not a guess near the victim');
     }
   });
 
-  test('VULN: passive watching detects ladder crossings to the period', () => {
-    // No sybils needed for the weaker version — just subscribe and watch. A crossing is a
-    // dated, exact statement about the cohort's growth.
-    const watch = (total: number): number | null => {
+  test('HOLDS-16b: passive watching no longer detects a ladder crossing to the period', () => {
+    // Was the second half of VULN-6: no sybils needed, just subscribe and watch. Under the
+    // old ladder, crossing 1000 or 2500 disclosed the exact period a cohort reached that
+    // size. Under a single band there is only one crossing ever — the k-anonymity floor —
+    // which is inherent to having a floor at all (F-16b), not a rung-differencing leak.
+    const watch = (total: number): string | null => {
       const list = Array.from({ length: 20 }, (_, i) => obs(`w${i}`, 0.5, Math.floor(total / 20)));
       list[0]!.subjectCount += total % 20;
       const out = gateRelease(COHORT, METRIC, list, () => true, 'head', {
@@ -678,12 +778,12 @@ describe('VULN-6: generalisation is fully invertible by an adversary who can sha
       });
       return out.released ? out.release.subjectCount : null;
     };
-    assert.equal(watch(499), null, 'below MIN_SUBJECTS the cohort is suppressed — itself a signal');
-    assert.equal(watch(500), 500);
-    assert.equal(watch(999), 500);
-    assert.equal(watch(1000), 1000, 'the exact period of the 1000th subject is disclosed');
-    assert.equal(watch(2499), 1000);
-    assert.equal(watch(2500), 2500);
+    assert.equal(watch(499), null, 'below MIN_SUBJECTS the cohort is suppressed — the one boundary left');
+    assert.equal(watch(500), '≥500');
+    assert.equal(watch(999), '≥500');
+    assert.equal(watch(1000), watch(999), 'no second crossing — 1000 no longer disclosed as distinct from 999');
+    assert.equal(watch(2499), '≥500');
+    assert.equal(watch(2500), watch(2499), 'nor 2500 — every rung above the floor reads identically');
   });
 });
 
@@ -774,11 +874,12 @@ describe('VULN-8: gateRelease accepts weaker-than-policy thresholds without comp
    * Unchanged. `ReleaseGateOptions` exposes minContributors / minSubjects /
    * maxContributorShare with `?? DEFAULT` resolution and no lower bound.
    *
-   * Count generalisation has made this *harder* to spot, not easier: a k=1 release now
-   * publishes contributorCount 0 rather than 1, and every cohort between 10 and 24
-   * contributors publishes the same 10, so the counts no longer distinguish a compliant
-   * release from a marginal one. The thresholds ARE in the provenance preimage now, but
-   * only as opaque bytes — there is no verifier to check them against policy.
+   * The published band is pinned to the public MIN_CONTRIBUTORS/MIN_SUBJECTS constants
+   * (F-16), not to whatever threshold the caller actually used, so this is still true post
+   * F-16: a k=1 release publishes '0' rather than '≥1', and every cohort between 10 and 24
+   * contributors publishes the identical '≥10', so the band still cannot distinguish a
+   * compliant release from a marginal one. The thresholds ARE in the provenance preimage
+   * now, but only as opaque bytes — there is no verifier to check them against policy.
    */
   test('VULN: a single workspace with three subjects is released on request', () => {
     const out = gateRelease(COHORT, METRIC, [obs('solo', 0.37, 3)], () => true, 'head', {
@@ -790,16 +891,16 @@ describe('VULN-8: gateRelease accepts weaker-than-policy thresholds without comp
     });
     assert.equal(out.released, true, 'k=1 release: one app, three people, no suppression');
     if (!out.released) return;
-    assert.equal(out.release.contributorCount, 0, 'generalisation reports 0, not 1');
-    assert.equal(out.release.subjectCount, 0);
+    assert.equal(out.release.contributorCount, '0', "the band is honest about the public floor, even though the caller's override let it through");
+    assert.equal(out.release.subjectCount, '0');
     assert.equal(out.release.provenanceHash.length, 64, 'and it carries a full provenance stamp');
   });
 
   test('VULN: published counts cannot distinguish k=10 from k=24', () => {
     const at10 = Array.from({ length: 10 }, (_, i) => obs(`w${i}`, 0.4, 60));
     const at24 = Array.from({ length: 24 }, (_, i) => obs(`w${i}`, 0.4, 25));
-    assert.equal(mustRelease(at10).contributorCount, 10);
-    assert.equal(mustRelease(at24).contributorCount, 10);
+    assert.equal(mustRelease(at10).contributorCount, '≥10');
+    assert.equal(mustRelease(at24).contributorCount, '≥10');
   });
 
   test('HOLDS: the budget still caps a single query at the cohort budget', () => {
@@ -1234,33 +1335,31 @@ describe('HOLDS: defences that survived the audit', () => {
     // Attempted attack: pad a thin cohort with non-consented rows so it clears k, or shift
     // the published distribution with rows nobody agreed to license.
     //
-    // The padding is chosen so that a leak would be unmistakable AFTER generalisation:
-    // 20 consented workspaces / 2000 subjects publish as 10 / 1000, whereas 70 workspaces /
-    // 52000 subjects would publish as 50 / 50000. Equality of the published figures is
-    // therefore evidence about the underlying counts, not an artefact of the ladder.
+    // Pre-F-16 this was shown by comparing published figures (20 workspaces / 2000
+    // subjects vs. 70 / 52000 published visibly different generalised counts). Bands make
+    // that comparison meaningless — any cohort clearing the floor publishes the identical
+    // '≥10'/'≥500' regardless of scale (HOLDS-C2). The leak-proof property has to be shown
+    // on the boundary instead: a consented cohort sitting just below MIN_SUBJECTS must stay
+    // refused even padded with 50,000 non-consented subjects, and the verdict's exact
+    // internal count (never published — see F-6 for what a refusal itself still leaks)
+    // must reflect only the consented rows.
     const consenting = new Set(Array.from({ length: 20 }, (_, i) => `w${i}`));
-    const clean = Array.from({ length: 20 }, (_, i) => obs(`w${i}`, 0.4, 100));
+    const clean = Array.from({ length: 20 }, (_, i) => obs(`w${i}`, 0.4, 20)); // 400 consented subjects
     const padded = [
       ...clean,
-      ...Array.from({ length: 50 }, (_, i) => obs(`nc${i}`, 0.99, 1000)),
+      ...Array.from({ length: 50 }, (_, i) => obs(`nc${i}`, 0.99, 1000)), // +50,000 unlicensed subjects
     ];
 
-    const a = mustRelease(clean);
+    const outA = gateRelease(COHORT, METRIC, clean, () => true, 'head', { budget: new PrivacyBudget() });
     const outB = gateRelease(COHORT, METRIC, padded, (o) => consenting.has(o.workspaceId), 'head', {
       budget: new PrivacyBudget(),
     });
-    assert.equal(outB.released, true);
-    if (!outB.released) return;
 
-    assert.equal(a.contributorCount, 10, 'true 20 contributors -> published 10');
-    assert.equal(a.subjectCount, 1000, 'true 2000 subjects -> published 1000');
-    assert.equal(outB.release.contributorCount, a.contributorCount);
-    assert.equal(outB.release.subjectCount, a.subjectCount);
-    // If the 50 non-consented workspaces had leaked into the counts:
-    assert.equal(generaliseCount(70), 50);
-    assert.equal(generaliseCount(52_000), 50_000);
-    assert.notEqual(outB.release.contributorCount, generaliseCount(70));
-    assert.notEqual(outB.release.subjectCount, generaliseCount(52_000));
+    assert.equal(outA.released, false, 'precondition: 400 consented subjects alone is below MIN_SUBJECTS');
+    assert.equal(outB.released, false, '50,000 non-consented subjects must not lift this over the bar');
+    if (outB.released) return;
+    assert.equal(outB.reason, 'too_few_subjects');
+    assert.equal(outB.verdict?.subjectCount, 400, 'threshold arithmetic saw only the consented rows');
   });
 
   test('HOLDS-2: non-consented rows cannot lift a sub-k cohort over the threshold', () => {

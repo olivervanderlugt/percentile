@@ -598,8 +598,11 @@ describe('cohort coarsening', () => {
       ['exact', 'all_builders', 'all_builders_all_sizes', 'all_ai_built_apps'],
     );
     // The shortfall reported is the broadest rung's — the one most likely to unlock —
-    // which is what turns a suppression into "3 more apps unlocks this".
-    assert.match(res.explanation, /7 more comparable app/);
+    // which is what turns a suppression into "a few more apps unlocks this". Banded
+    // (F-6 partial fix, landed alongside F-16): the explanation no longer spells out the
+    // exact shortfall, which used to combine with the public MIN_CONTRIBUTORS floor to
+    // disclose the cohort's exact contributor count in one query.
+    assert.match(res.explanation, /a few more comparable app/);
   });
 
   test('observations from another period never rescue a cohort at any breadth', () => {

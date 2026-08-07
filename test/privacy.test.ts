@@ -262,7 +262,7 @@ describe('release gate', () => {
     const p = out.release.percentiles;
     assert.ok(p.p10 <= p.p25 && p.p25 <= p.p50 && p.p50 <= p.p75 && p.p75 <= p.p90);
     assert.ok(p.p50 >= 0 && p.p50 <= 1, 'values must stay inside the public domain bounds');
-    assert.equal(out.release.contributorCount, 25);
+    assert.equal(out.release.contributorCount, '≥10', 'F-16: published as a band, not the exact count');
     assert.ok(out.release.provenanceHash.length === 64);
   });
 

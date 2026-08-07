@@ -111,14 +111,35 @@ export function checkKAnonymity(
   return { ok: true, contributorCount, subjectCount };
 }
 
+/**
+ * Band a shortfall so the in-product explanation cannot be inverted to an exact count
+ * (F-6, partial fix landed alongside F-16). `explainSuppression` used to interpolate
+ * `verdict.shortfall` verbatim — a public floor (`MIN_SUBJECTS`) plus one visible integer
+ * is a one-query exact disclosure of the cohort's true count, no released number involved
+ * at all. Three bands, per docs/11's F-6 fix: exact enough to be useful copy ("needs a
+ * few more end users"), coarse enough that a single query no longer inverts.
+ *
+ * This does not close F-6: `KAnonymityVerdict.shortfall` is still exact internally (used
+ * by `explainSuppression` here and by UI callers that need the real number for their own
+ * gated surfaces), and an adversary who can issue many refusals can still bisect the band
+ * edges. See docs/11's F-6 section for the rest of that fix (drop the exact fields from
+ * the `ok: false` verdict entirely, stop returning `verdict` on the refusal path, budget
+ * or rate-limit suppressed queries) — deliberately not done here.
+ */
+export function shortfallBand(n: number): 'a few' | 'several' | 'many' {
+  if (n < 10) return 'a few';
+  if (n < 100) return 'several';
+  return 'many';
+}
+
 /** Human-readable explanation. Shown in-product, so it must not sound like an error. */
 export function explainSuppression(verdict: KAnonymityVerdict): string | null {
   if (verdict.ok) return null;
   switch (verdict.reason) {
     case 'too_few_contributors':
-      return `This benchmark unlocks once ${verdict.shortfall} more comparable app(s) contribute.`;
+      return `This benchmark unlocks once ${shortfallBand(verdict.shortfall)} more comparable app(s) contribute.`;
     case 'too_few_subjects':
-      return `This benchmark needs ${verdict.shortfall} more end users in the cohort before it can be shown.`;
+      return `This benchmark needs ${shortfallBand(verdict.shortfall)} more end users in the cohort before it can be shown.`;
     case 'contributor_dominance':
       return 'One app dominates this cohort, so publishing it would expose that app. Held back until the mix broadens.';
   }
