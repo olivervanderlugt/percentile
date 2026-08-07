@@ -12,6 +12,13 @@ caller's predicate. The `VULN-10` reproductions are converted to `HOLDS-11` guar
 suite's convention. One residual stays open — recorded in the F-2 section below. **F-8 is
 now the head of the queue.**
 
+**Update, 7 August 2026 — F-8 is fixed.** Step 4 of the gate now collapses eligible rows to
+one value per workspace (the `subjectCount`-weighted mean of that workspace's rows) before
+either noise mechanism runs, and asserts one row per contributor against the k-anonymity
+verdict. The `VULN-4` reproductions are converted to `HOLDS-12` guards per the suite's
+convention — details in the F-8 section below. **F-16 — not F-8 — is now the head of the
+queue.**
+
 **Scope.** `src/core/privacy/release-gate.ts`, `src/core/privacy/k-anonymity.ts`,
 `src/core/privacy/differential-privacy.ts`, `src/core/consent.ts`, `src/core/identity.ts`,
 `src/core/redaction.ts`, and the wired call path through `src/api/server.ts` and
@@ -56,7 +63,7 @@ Two things still block the claim:
    workspace's value with a **98% single-release classifier** and **±0.020 recovery from 40
    queries**. This is the same class of defect as the old F-1 — a mechanism calibrated for
    the wrong unit — and it will keep reappearing until the gate collapses to one row per
-   workspace.
+   workspace. *(Fixed after this audit, 7 August 2026 — see the F-8 section for what landed.)*
 
 Two other things changed shape rather than going away:
 
@@ -80,7 +87,8 @@ Two other things changed shape rather than going away:
 **One regression was introduced.** `meanSensitivity` changed from
 `(hi − lo) / verdict.contributorCount` to `(hi − lo) / values.length`. `values.length` is
 rows, not contributors, so the change moved the mean's calibration *further* from the
-declared unit of contribution. See F-8.
+declared unit of contribution. See F-8. *(Moot since the F-8 fix: `values` now holds one
+element per workspace, so the two denominators coincide — asserted in the gate.)*
 
 ---
 
@@ -115,7 +123,7 @@ Also verified as sound in this pass and newly guarded:
 | # | Finding | Severity | Works? | Change |
 |---|---|---|---|---|
 | F-2 | Co-op release never consults per-subject consent | **Critical** | No | **fixed post-audit (6 Aug 2026)** |
-| F-8 | Privacy unit is a row; declared unit is a workspace | **Critical** | Yes | **escalated + regression** |
+| F-8 | Privacy unit is a row; declared unit is a workspace | **Critical** | No | **fixed post-audit (7 Aug 2026)** |
 | F-3 | Privacy budget keyed on attacker-supplied metadata | **High** | Yes | unchanged |
 | F-4 | Coarsening ladder multiplies ε over nested populations | **High** | Yes | partly mitigated |
 | F-6 | Suppression path is a free, exact, unbudgeted oracle | **High** | Yes | **relatively worse** |
@@ -189,6 +197,36 @@ explicit per-subject ledger query rather than `coopEnrolled`.
 
 **Severity: Critical (escalated from High). Contains a regression introduced by this round.**
 `src/core/privacy/release-gate.ts:146, 169`, `src/api/store.ts:87`.
+
+> **Status update, 7 August 2026 — fixed as prescribed below.** Step 4 of `gateRelease` now
+> collapses eligible rows to one value per workspace — the `subjectCount`-weighted mean of
+> that workspace's rows — before either mechanism runs, and asserts that exactly one row
+> per contributor (`MAX_ROWS_PER_CONTRIBUTOR = 1`, checked against the k-anonymity
+> verdict) enters the mechanisms, so a refactor that feeds raw rows through throws instead
+> of silently reopening the channel. `(hi − lo) / values.length` is now genuinely the
+> mean's per-workspace sensitivity, `exponentialQuantile` sees one element per privacy
+> unit, and the regression noted above is moot — rows and contributors coincide by
+> construction. Re-running the original attacks: the single-release classifier scores
+> ~50% (was 98.0%), the 40-query inversion returns the cohort mean whatever the stuffer
+> submits (was ±0.020 recovery), and 6000 stuffed rows leave the published p50 at the
+> cohort median (was tracking the stuffer to within 0.02). The `VULN-4` reproductions are
+> converted to `HOLDS-12` (4 tests, which fail against the un-collapsed gate); `HOLDS-10`
+> stays as the control.
+>
+> **Interpretation note.** The prescription's "weight the resulting distribution by
+> `subjectCount`" is applied *inside* the collapse — a workspace's rows are weighted by
+> their `subjectCount` — and the collapsed distribution enters the mechanisms unweighted.
+> Weighting the cross-workspace statistics by subject share instead would give a large
+> workspace influence proportional to its subjects again, making
+> `(hi − lo) / values.length` an understatement of the mean's sensitivity — the very
+> defect this fix removes — so the unweighted reading is the one consistent with the
+> rest of this Fix's claims.
+>
+> **Residual.** F-2's residual folds in here as designed *only partially*: the collapse
+> weights by the raw `subjectCount`, and each row's value is still computed over the
+> benchmark-tier denominator at rollup. Subjects who granted `benchmark_contribution` but
+> denied `coop_licensing` still influence the value (not the thresholds) their workspace
+> contributes. That remains open, recorded in the F-2 section.
 
 ```ts
 const values = eligible.map((o) => clamp(o.value, metric.lo, metric.hi));   // one entry per ROW
@@ -685,7 +723,8 @@ Attacks attempted in this pass that failed. Each is now a regression guard.
    recorded in its section.)*
 2. **F-8** — collapse to one value per workspace before step 4. One change closes a live DP
    violation in the mean, closes the percentile channel at scale, and makes the 34% dominance
-   check mean what it says.
+   check mean what it says. *(Done, 7 August 2026, with an interpretation note and the
+   inherited F-2 residual recorded in its section.)*
 3. **F-16** — stop publishing a deterministic function of an attacker-movable count. Prefer
    the k-threshold band; otherwise `noisyCount` on its own ε line, noised before snapping.
 4. **F-3 / F-4** — per-workspace epsilon ledger keyed on population, not label. This also

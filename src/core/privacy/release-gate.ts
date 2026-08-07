@@ -13,7 +13,8 @@
  *   1. consent filter      — drop observations lacking co-op consent
  *   2. k-anonymity         — contributors, subjects, dominance
  *   3. privacy budget      — refuse if this cohort's epsilon is exhausted
- *   4. noise injection     — exponential mechanism for quantiles, Laplace for the mean
+ *   4. noise injection     — collapse to one value per workspace, then exponential
+ *                            mechanism for quantiles, Laplace for the mean
  *   5. provenance stamp    — bind the release to a consent-ledger head
  */
 
@@ -70,6 +71,13 @@ export function generaliseCount(n: number): number {
   }
   return out;
 }
+
+/**
+ * Hard ceiling on rows per contributor entering the noise mechanisms (F-8). The privacy
+ * unit is the workspace, so the mechanisms must see exactly one element per workspace —
+ * gateRelease collapses to that and asserts it. Exported so tests can pin the constant.
+ */
+export const MAX_ROWS_PER_CONTRIBUTOR = 1;
 
 function percentile(sorted: readonly number[], p: number): number {
   if (sorted.length === 0) throw new Error('release-gate: empty distribution');
@@ -143,13 +151,50 @@ export function gateRelease(
 
   // 4. Noise.
   //
-  //    Quantiles go through the exponential mechanism, NOT Laplace. Laplace here needs a
-  //    sensitivity, and the obvious choice — (hi-lo)/n, correct for a mean — is wrong for
-  //    an order statistic and decays as 1/n, so larger cohorts would get less noise while
-  //    the real sensitivity stays flat. See exponentialQuantile for the full reasoning.
+  //    Before any mechanism runs: collapse to ONE value per workspace (F-8). Both
+  //    mechanisms below are calibrated per element of `values` — the Laplace mean by
+  //    (hi-lo)/values.length, the exponential mechanism by a rank utility with
+  //    sensitivity 1 per element — while the declared unit of contribution is the
+  //    workspace. Fed raw rows, a workspace holding R of the N rows takes R times the
+  //    declared epsilon, and nothing upstream bounds rows per workspace. So each
+  //    workspace's rows are collapsed to their subjectCount-weighted mean, and the
+  //    mechanisms only ever see one element per privacy unit. This is what makes
+  //    (hi-lo)/values.length genuinely the mean's per-workspace sensitivity and makes
+  //    the 34% dominance check bind on the same unit the noise is calibrated for.
+  const byWorkspace = new Map<string, { weightedSum: number; weight: number }>();
+  for (const o of eligible) {
+    const v = clamp(o.value, metric.lo, metric.hi);
+    const entry = byWorkspace.get(o.workspaceId) ?? { weightedSum: 0, weight: 0 };
+    entry.weightedSum += v * o.subjectCount;
+    entry.weight += o.subjectCount;
+    byWorkspace.set(o.workspaceId, entry);
+  }
+  const values = [...byWorkspace.values()].map((entry) => {
+    // Unreachable while step 1 requires consentedSubjectCount > 0 (subjects carrying
+    // consent are a subset of subjects). Fail closed rather than divide by zero.
+    if (entry.weight <= 0) {
+      throw new Error('release-gate: workspace with non-positive subject weight');
+    }
+    return entry.weightedSum / entry.weight;
+  });
+
+  // One row per workspace, by construction above — asserted against the k-anonymity
+  // verdict so a future refactor that feeds raw rows to the mechanisms fails loudly
+  // instead of silently reopening F-8.
+  if (values.length !== verdict.contributorCount * MAX_ROWS_PER_CONTRIBUTOR) {
+    throw new Error(
+      `release-gate: ${values.length} rows entering the noise mechanisms for ` +
+        `${verdict.contributorCount} contributors — the one-value-per-workspace invariant is broken`,
+    );
+  }
+
+  // Quantiles go through the exponential mechanism, NOT Laplace. Laplace here needs a
+  // sensitivity, and the obvious choice — (hi-lo)/n, correct for a mean — is wrong for
+  // an order statistic and decays as 1/n, so larger cohorts would get less noise while
+  // the real sensitivity stays flat. See exponentialQuantile for the full reasoning.
   //
-  //    The mean still uses Laplace, because (hi-lo)/n genuinely IS its sensitivity.
-  const values = eligible.map((o) => clamp(o.value, metric.lo, metric.hi));
+  // The mean still uses Laplace, because (hi-lo)/n genuinely IS its sensitivity now
+  // that n counts workspaces.
 
   // The budget splits across the six statistics that consume it: five percentiles and
   // the mean. The published counts are generalised rather than noised (see below), so

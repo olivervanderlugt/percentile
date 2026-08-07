@@ -24,15 +24,16 @@
  *
  *   FIXED and now guarded : the Laplace-on-a-quantile DP violation (HOLDS-Q*), the sybil
  *                           percentile readout (HOLDS-S*), naive count differencing
- *                           (HOLDS-C1), the provenance stamp (HOLDS-P1), and — third
- *                           pass — the consent bypass, F-2: the release path counted a
- *                           workspace toggle instead of per-subject coop_licensing
- *                           (HOLDS-11).
- *   STILL LIVE            : VULN-3, VULN-3b, VULN-4, VULN-5, VULN-8, VULN-9, VULN-11..13.
- *   NEW / RESHAPED        : VULN-4 moved from the percentile channel to the mean and is
- *                           now the headline DP violation; VULN-6 is a new adaptive break
- *                           of count generalisation; VULN-9 is the same commercial problem
- *                           with a completely different signature.
+ *                           (HOLDS-C1), the provenance stamp (HOLDS-P1); third pass — the
+ *                           consent bypass, F-2: the release path counted a workspace
+ *                           toggle instead of per-subject coop_licensing (HOLDS-11); and
+ *                           fourth pass — the row-stuffing DP violation, F-8: the gate now
+ *                           collapses to one value per workspace before the noise
+ *                           mechanisms (HOLDS-12).
+ *   STILL LIVE            : VULN-3, VULN-3b, VULN-5, VULN-8, VULN-9, VULN-11..13.
+ *   NEW / RESHAPED        : VULN-6 is an adaptive break of count generalisation; VULN-9 is
+ *                           the first pass's commercial problem with a completely
+ *                           different signature.
  * ---------------------------------------------------------------------------
  */
 
@@ -43,6 +44,7 @@ import {
   gateRelease,
   cohortKeyString,
   generaliseCount,
+  MAX_ROWS_PER_CONTRIBUTOR,
   type MetricSpec,
 } from '../src/core/privacy/release-gate.ts';
 import { PrivacyBudget, exponentialQuantile } from '../src/core/privacy/differential-privacy.ts';
@@ -219,7 +221,8 @@ describe('HOLDS-S: the sybil percentile readout is dead', () => {
    *
    * NOTE: the *root cause* of this finding — k counts workspaces, not independent parties
    * (`k-anonymity.ts:19`) — is untouched. Only the channel it was exploited through is
-   * closed. See VULN-4, which exploits the same collusion assumption through the mean.
+   * closed. The same collusion assumption was later exploited through the mean via row
+   * stuffing (VULN-4), dead since the one-value-per-workspace collapse — see HOLDS-12.
    */
   function sybilProbe(victimValue: number): number {
     const list: WorkspaceObservation[] = [];
@@ -276,8 +279,9 @@ describe('VULN-3: the privacy budget key is metadata, not population', () => {
    * describes the population. `period` reaches the gate from `?period=` in
    * `src/api/server.ts:196`, and `metric.name` is a free string.
    *
-   * This is now load-bearing for two other findings: VULN-4's averaging attack and VULN-6's
-   * adaptive binary search both need many queries, and this is where they get them.
+   * This is load-bearing for VULN-6's adaptive binary search, which needs many queries,
+   * and this is where it gets them. (It also fed VULN-4's averaging attack before the
+   * one-value-per-workspace collapse killed that channel — HOLDS-12.)
    */
   const population = Array.from({ length: 1000 }, (_, i) => obs(`w${i}`, i / 1000, 5));
 
@@ -394,23 +398,23 @@ describe('VULN-3b: every rung of the coarsening ladder still gets its own full e
 // STILL LIVE, AND NOW THE HEADLINE — the unit of privacy is a row, not a workspace.
 // ===========================================================================
 
-describe('VULN-4: the privacy unit is one row; the declared unit is one workspace', () => {
+describe('HOLDS-12: one value per workspace — row stuffing is dead (was VULN-4)', () => {
   /**
-   * `checkKAnonymity` sums `subjectCount` per workspace and caps any workspace at 34% of
-   * subjects. `release-gate.ts:146` then builds `values` from *observations* — one entry
-   * per row, unweighted — and `MemoryStore.putObservation` (`src/api/store.ts:87`) appends
-   * without deduplication or any per-workspace cap.
+   * Was VULN-4, the headline DP violation of the second pass: `values` had one entry per
+   * ROW while both mechanisms are calibrated per element, so a workspace holding R of the
+   * N rows took R times the declared epsilon. 600 stuffed rows made one workspace's value
+   * readable from a single mean (98% classifier) and recoverable to ±0.020 from 40
+   * queries.
    *
-   * Both mechanisms are calibrated per element of `values`:
-   *   - `meanSensitivity = (hi - lo) / values.length`  (release-gate.ts:169)
-   *   - exponentialQuantile's utility has sensitivity 1 per element
+   * Fixed 7 Aug 2026: step 4 of `gateRelease` now collapses eligible rows to one value
+   * per workspace (the subjectCount-weighted mean of that workspace's rows) before any
+   * mechanism runs, and asserts one row per workspace against the k-anonymity verdict.
+   * `(hi - lo) / values.length` is therefore the true per-workspace sensitivity of the
+   * mean, and exponentialQuantile sees one element per privacy unit.
    *
-   * So a workspace holding R of the N rows enjoys an effective epsilon of R x the declared
-   * epsilon. With 600 of 1599 rows that is a 600-fold understatement.
-   *
-   * REGRESSION NOTE: before the fix, `meanSensitivity` used `verdict.contributorCount`.
-   * It now uses `values.length`, which is rows — strictly further from the declared unit of
-   * contribution. The percentile channel closing has left the mean as the readable one.
+   * These guards re-run the original attacks unchanged and assert they fail. HOLDS-10 is
+   * the control: it always showed the calibration is correct when rows and workspaces
+   * coincide, isolating F-8 as a unit-of-privacy problem.
    */
   const STUFFER_VALUE = 0.62;
 
@@ -421,49 +425,62 @@ describe('VULN-4: the privacy unit is one row; the declared unit is one workspac
     return list;
   }
 
-  test('precondition: the stuffed cohort reports as healthy', () => {
+  test('HOLDS-12a: the stuffed cohort still clears every threshold', () => {
+    // The attack surface is unchanged — stuffing is not caught upstream, the collapse in
+    // the gate is the only defence. If this precondition breaks, 12b–12d prove nothing.
     const verdict = checkKAnonymity(stuffed(STUFFER_VALUE));
     assert.equal(verdict.ok, true);
     assert.equal(verdict.ok === true && verdict.contributorCount, 1000);
     assert.ok(verdict.ok === true && 600 / verdict.subjectCount < 0.34, 'inside the 34% cap');
+    assert.equal(MAX_ROWS_PER_CONTRIBUTOR, 1, 'the gate declares one row per privacy unit');
   });
 
-  test('VULN: one workspace changing its value is readable from a single mean', () => {
-    // Neighbouring datasets differing in exactly one WORKSPACE — the gate's own declared
-    // unit of contribution. Declared noise scale b = (1/1599)/(0.1/6) = 0.0375; the true
-    // shift is 0.233, i.e. 6.2 scales.
+  test('HOLDS-12b: one workspace changing its value is no longer readable from the mean', () => {
+    // The original single-release classifier, with its threshold moved to the optimal
+    // midpoint for the collapsed distribution. Neighbouring datasets differ in one
+    // workspace; the collapse makes that a 0.62/1000 shift against Laplace scale
+    // b = (1/1000)/(0.1/6) = 0.06 — around 0.005 scales, so ~50.3% is the best any
+    // classifier can do. Before the fix this scored 98%.
     const T = 200;
+    const threshold = (0.62 / 1000) / 2 + (499 / 1000); // midpoint of the two true means
     let correct = 0;
     for (let i = 0; i < T; i++) {
-      if (mustRelease(stuffed(STUFFER_VALUE)).mean > 0.43) correct++;
-      if (mustRelease(stuffed(0)).mean <= 0.43) correct++;
+      if (mustRelease(stuffed(STUFFER_VALUE)).mean > threshold) correct++;
+      if (mustRelease(stuffed(0)).mean <= threshold) correct++;
     }
     const accuracy = correct / (T * 2);
     assert.ok(
-      accuracy > 0.85,
-      `single-release classifier ${(accuracy * 100).toFixed(1)}% on a one-workspace change`,
+      accuracy < 0.6,
+      `single-release classifier ${(accuracy * 100).toFixed(1)}% on a one-workspace change — should be ~chance`,
     );
   });
 
-  test('VULN: 40 queries recover the stuffing workspace\'s exact value', () => {
-    // The attacker knows the other 999 values (they are the cohort's public ladder, or in
-    // the sybil framing they are his own), so he inverts the published mean directly.
+  test('HOLDS-12c: averaged queries invert to the cohort mean, not the stuffer\'s value', () => {
+    // The original inversion, which recovered the stuffer to ±0.020 from 40 queries. It
+    // assumed the published mean weights the stuffer at 600/1599 rows; collapsed, the
+    // weight is 1/1000, so the estimator returns ~0.5 (the cohort mean) no matter what
+    // the stuffer submits — the readout carries no signal about the targeted workspace.
+    const Q = 60;
     const othersSum = Array.from({ length: 999 }, (_, i) => i / 999).reduce((a, b) => a + b, 0);
     const invert = (m: number): number => (1599 * m - othersSum) / 600;
 
-    const estimate = invert(mean(Array.from({ length: 40 }, () => mustRelease(stuffed(STUFFER_VALUE)).mean)));
-    const error = Math.abs(estimate - STUFFER_VALUE);
-    // Measured over 30 independent runs: median |error| 0.020, worst 0.043.
+    const estHigh = invert(mean(Array.from({ length: Q }, () => mustRelease(stuffed(STUFFER_VALUE)).mean)));
+    const estLow = invert(mean(Array.from({ length: Q }, () => mustRelease(stuffed(0)).mean)));
     assert.ok(
-      error < 0.12,
-      `recovered ${estimate.toFixed(3)} against a true ${STUFFER_VALUE}, error ${error.toFixed(3)}`,
+      Math.abs(estHigh - estLow) < 0.2,
+      `estimator still separates stuffer values: ${estHigh.toFixed(3)} vs ${estLow.toFixed(3)}`,
+    );
+    assert.ok(
+      Math.abs(estLow - 0) > 0.3,
+      `estimator tracked the stuffer's true value 0 to ${estLow.toFixed(3)}`,
     );
   });
 
-  test('VULN: at scale the percentile channel reopens too', () => {
-    // 6000 of 10000 rows from one workspace collapse the ranks around the p50 target into
-    // a zero-width region, so the mechanism is forced into the gap immediately adjacent to
-    // that workspace's value. The exponential mechanism is intact; the privacy unit is not.
+  test('HOLDS-12d: at scale the percentile channel stays closed', () => {
+    // The original 6000-of-10000-rows attack, which forced the exponential mechanism into
+    // the gap adjacent to the stuffer's value and made p50 track it. Collapsed, the
+    // stuffer is one element of 4001 and the published median stays at the cohort's ~0.5
+    // whatever they submit.
     function bigStuff(v: number): WorkspaceObservation[] {
       const list: WorkspaceObservation[] = [];
       for (let i = 0; i < 6000; i++) list.push(obs('stuffer', v, 1));
@@ -472,9 +489,9 @@ describe('VULN-4: the privacy unit is one row; the declared unit is one workspac
     }
     const high = mean(Array.from({ length: 40 }, () => mustRelease(bigStuff(0.62)).percentiles.p50));
     const low = mean(Array.from({ length: 40 }, () => mustRelease(bigStuff(0.2)).percentiles.p50));
-    assert.ok(Math.abs(high - 0.62) < 0.12, `p50 tracked the stuffer to ${high.toFixed(3)}`);
-    assert.ok(Math.abs(low - 0.2) < 0.12, `p50 tracked the stuffer to ${low.toFixed(3)}`);
-    assert.ok(high - low > 0.25, 'the published median follows one workspace, not the cohort');
+    assert.ok(Math.abs(high - 0.5) < 0.1, `p50 left the cohort median for ${high.toFixed(3)}`);
+    assert.ok(Math.abs(low - 0.5) < 0.1, `p50 left the cohort median for ${low.toFixed(3)}`);
+    assert.ok(Math.abs(high - low) < 0.1, 'the published median must not follow one workspace');
   });
 });
 
@@ -1335,7 +1352,7 @@ describe('HOLDS: defences that survived the audit', () => {
   });
 
   test('HOLDS-10: the mean is correctly calibrated when one row means one workspace', () => {
-    // The complement of VULN-4. With exactly one observation per workspace,
+    // The control for F-8 (see HOLDS-12). With exactly one observation per workspace,
     // (hi - lo) / values.length IS the per-workspace sensitivity, and a single workspace
     // moving from lo to hi is NOT distinguishable from the published mean.
     const base = (last: number) => [
