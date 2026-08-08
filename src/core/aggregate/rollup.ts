@@ -40,6 +40,8 @@ import {
   explainSuppression,
   type KAnonymityVerdict,
 } from '../privacy/k-anonymity.ts';
+import type { CohortExclusivityLedger } from '../privacy/differential-privacy.ts';
+import { cohortKeyString } from '../privacy/release-gate.ts';
 
 const DAY_MS = 86_400_000;
 
@@ -502,6 +504,13 @@ export type CohortResolution =
  * through. It exists because the two must agree: if the walk counts observations the gate
  * will later drop, it hands back a cohort that then gets suppressed, and the user sees a
  * benchmark flicker in and out for reasons nobody can explain.
+ *
+ * `exclusivity` is the same agreement applied to F-4's one-rung rule. The gate releases at
+ * most one rung per (workspace, metric, period), so a walk that ignored existing claims
+ * would keep selecting rungs the gate then refuses. Given the ledger, the walk skips any
+ * rung whose contributors are already published under a different cohort label and settles
+ * on the one they are actually in — which is what makes the selection *binding* rather
+ * than merely checked afterwards.
  */
 export function narrowestReleasableCohort(
   cohort: CohortKey,
@@ -511,6 +520,7 @@ export function narrowestReleasableCohort(
     minContributors?: number;
     minSubjects?: number;
     maxContributorShare?: number;
+    exclusivity?: { ledger: CohortExclusivityLedger; metricId: string };
   } = {},
 ): CohortResolution {
   const eligible = opts.eligible ?? (() => true);
@@ -525,6 +535,20 @@ export function narrowestReleasableCohort(
       maxContributorShare: opts.maxContributorShare,
     });
     attempts.push({ breadth: rung.breadth, cohort: rung.cohort, label: rung.label, verdict });
+
+    if (verdict.ok && opts.exclusivity) {
+      const contributors = [...new Set(matched.map((o) => o.workspaceId))];
+      const claimable = opts.exclusivity.ledger.canClaim(
+        contributors,
+        opts.exclusivity.metricId,
+        rung.cohort.period,
+        cohortKeyString(rung.cohort),
+      );
+      // Already published under a different rung this period. Keep walking: the rung they
+      // are actually in is further along the ladder, and offering this one would only
+      // produce a refusal the caller cannot act on.
+      if (!claimable) continue;
+    }
 
     if (verdict.ok) {
       const widened = rung.dropped.length > 0;
