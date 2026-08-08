@@ -78,8 +78,34 @@ The consent ledger deliberately does *not* live in ClickHouse. It is small, it i
 append-only, it is the legal record of the business, and it needs transactional guarantees
 ClickHouse does not provide.
 
-`src/api/store.ts` is an in-memory stand-in implementing the interface ClickHouse would
-satisfy, so swapping it is a driver change rather than a rewrite.
+`src/api/store.ts` defines the interface. Two drivers implement it: `MemoryStore` (used by
+the test suite — fast, offline, no setup) and `PostgresStore` (`src/api/postgres-store.ts`).
+`PERCENTILE_STORE` selects; with it unset the choice follows `DATABASE_URL`.
+
+### What is actually built, as of 8 Aug 2026
+
+**One Postgres database.** Not the table above. The table is the shape this grows into, and
+the interface is unchanged so it remains a driver swap — but nothing in the MVP runs
+ClickHouse, Kafka or an object store, and describing it as if it did is the failure mode
+both audits caught this document in.
+
+The reasoning: the ClickHouse/Kafka split earns its keep at billions of rows. At the volume
+the first hundred apps produce it buys nothing and costs a second and third system to
+operate, monitor and pay for. Neon's free tier holds the whole thing at zero cost.
+
+What that trade actually costs, stated plainly:
+
+| Lost | Consequence |
+|---|---|
+| ClickHouse TTL | Postgres has no TTL. Expiry is a scheduled query — `npm run retention`. Forgetting to schedule it over-retains, which surfaces in an audit rather than a support ticket. |
+| Kafka's buffer | A write failure is returned to the SDK rather than absorbed by a broker. The SDK already re-queues and retries, and ingest is idempotent on `eventId`, so the durability story holds — but a sustained outage drops events once the client's 1,000-event queue fills. |
+| Columnar scans | Dashboard queries are indexed row scans. Fine at MVP volume; the thing to watch is `dailyCounts` as any single workspace's event count grows. |
+
+The consent ledger's requirements are unchanged and are the reason the single database is
+Postgres rather than SQLite or a KV store: it is append-only, it must never lose an entry,
+and its hash chain needs a real serialisation point. `appendConsent` takes an advisory lock
+and computes the chain hash inside one SQL statement, because a read-modify-write across
+round trips would let two concurrent appends fork the chain.
 
 ## Aggregation
 

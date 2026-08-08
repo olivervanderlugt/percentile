@@ -1184,9 +1184,9 @@ describe('HOLDS-11: the release path now counts per-subject coop_licensing conse
     assert.equal(o.consentedSubjectCount, 1, 'only bob may be licensed after the withdrawal');
   });
 
-  test('HOLDS: the workspace toggle alone can no longer license withdrawn subjects', () => {
+  test('HOLDS: the workspace toggle alone can no longer license withdrawn subjects', async () => {
     const store = new MemoryStore();
-    store.upsertProfile({
+    await store.upsertProfile({
       workspaceId: 'ws1',
       builder: 'lovable',
       vertical: 'b2b_saas',
@@ -1205,8 +1205,13 @@ describe('HOLDS-11: the release path now counts per-subject coop_licensing conse
 
     // The production predicate refuses, and so does a predicate that says yes to
     // everything — the per-subject half of the check lives inside the gate.
+    //
+    // Enrolment is resolved up front rather than looked up inside the predicate, mirroring
+    // `/v1/benchmarks`: the store is async now, and the gate's predicate is synchronous by
+    // design so that the gate itself stays a pure function of the observations it is given.
+    const enrolled = (await store.hasCoopConsent('ws1')) ? new Set(['ws1']) : new Set<string>();
     for (const predicate of [
-      (o: WorkspaceObservation) => store.hasCoopConsent(o.workspaceId) && o.consentedSubjectCount > 0,
+      (o: WorkspaceObservation) => enrolled.has(o.workspaceId) && o.consentedSubjectCount > 0,
       () => true,
     ]) {
       const out = gateRelease(COHORT, METRIC, [row], predicate, 'head', {

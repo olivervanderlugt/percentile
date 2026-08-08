@@ -17,14 +17,15 @@
 import { serve } from '@hono/node-server';
 import { Hono } from 'hono';
 
-import { ConsentLedger } from '../core/consent.ts';
+import { SubjectConsentSnapshot } from '../core/consent.ts';
 import { ingest } from '../core/ingest.ts';
 import { deriveConsentAnchor, subjectKeysForRetentionWindow } from '../core/identity.ts';
 import { gateRelease } from '../core/privacy/release-gate.ts';
 import { PrivacyBudget } from '../core/privacy/differential-privacy.ts';
 import { compare } from '../core/aggregate/benchmarks.ts';
-import { MemoryStore } from './store.ts';
-import type { CohortKey, ConsentPurpose, RawEvent } from '../core/types.ts';
+import { createStore } from './store-factory.ts';
+import { hashApiKey } from './api-key.ts';
+import type { CohortKey, ConsentPurpose, ConsentRecord, RawEvent } from '../core/types.ts';
 
 const ROOT_SECRET = process.env.PERCENTILE_ROOT_SECRET ?? '';
 const RETENTION_DAYS = Number(process.env.PERCENTILE_RETENTION_DAYS ?? 400);
@@ -36,17 +37,30 @@ if (!ROOT_SECRET || ROOT_SECRET.length < 32) {
 }
 
 const identity = { rootSecret: ROOT_SECRET };
-const ledger = new ConsentLedger();
-const store = new MemoryStore();
+const { store, kind: storeKind } = createStore();
 const budget = new PrivacyBudget();
+
+/** Purposes withdrawn together by the erasure endpoint, in ledger order. */
+const ALL_PURPOSES: ConsentPurpose[] = [
+  'product_analytics',
+  'benchmark_contribution',
+  'coop_licensing',
+];
 
 export const app = new Hono();
 
-/** Resolve the workspace from the ingest key. Real impl: hashed key lookup + rate limit. */
-function workspaceFromRequest(authorization: string | undefined): string | null {
+/**
+ * Resolve the workspace from the presented API key.
+ *
+ * The key is hashed before lookup and only its digest is ever stored, so the table cannot
+ * be read back into working credentials. Rate limiting is applied by the caller — see
+ * `rateLimit()` in `auth.ts` — because it needs the key identity this returns.
+ */
+async function workspaceFromRequest(authorization: string | undefined): Promise<string | null> {
   if (!authorization?.startsWith('Bearer ')) return null;
   const key = authorization.slice(7).trim();
-  return key ? store.workspaceForKey(key) : null;
+  if (!key) return null;
+  return store.workspaceForKeyHash(hashApiKey(key));
 }
 
 /**
@@ -109,10 +123,12 @@ export function configureGeoLookup(lookup: ((ip: string) => string | null) | und
   geoLookup = lookup;
 }
 
-app.get('/health', (c) => c.json({ ok: true, ledgerEntries: ledger.length }));
+app.get('/health', async (c) =>
+  c.json({ ok: true, store: storeKind, ledgerEntries: await store.ledgerLength() }),
+);
 
 app.post('/v1/events', async (c) => {
-  const workspaceId = workspaceFromRequest(c.req.header('authorization'));
+  const workspaceId = await workspaceFromRequest(c.req.header('authorization'));
   if (!workspaceId) return c.json({ error: 'unauthorized' }, 401);
 
   const body = await c.req.json<{ events: RawEvent[] }>().catch(() => null);
@@ -138,6 +154,11 @@ app.post('/v1/events', async (c) => {
       workspaceId,
       context: { ...raw.context, ip: ip ?? raw.context?.ip },
     };
+    // The subject's consent is loaded before the pipeline runs, so ingest itself stays a
+    // pure function. One indexed lookup per event; the anchor is stable per identifier, so
+    // a batch from one visitor hits the same row.
+    const anchor = deriveConsentAnchor(identity, workspaceId, raw.identifier);
+    const ledger = new SubjectConsentSnapshot(await store.consentForSubject(workspaceId, anchor));
     const outcome = ingest(event, { identity, ledger, geo, geoLookup });
 
     if (!outcome.accepted) {
@@ -150,7 +171,7 @@ app.post('/v1/events', async (c) => {
       ? outcome.event.permittedPurposes.filter((p) => p === 'product_analytics')
       : outcome.event.permittedPurposes;
 
-    store.putEvent({ ...outcome.event, permittedPurposes: permitted });
+    await store.putEvent({ ...outcome.event, permittedPurposes: permitted });
     results.accepted++;
     results.findings.push(...outcome.findings);
   }
@@ -165,7 +186,7 @@ app.post('/v1/events', async (c) => {
 });
 
 app.post('/v1/consent', async (c) => {
-  const workspaceId = workspaceFromRequest(c.req.header('authorization'));
+  const workspaceId = await workspaceFromRequest(c.req.header('authorization'));
   if (!workspaceId) return c.json({ error: 'unauthorized' }, 401);
 
   const body = await c.req
@@ -188,24 +209,25 @@ app.post('/v1/consent', async (c) => {
   // expire a *withdrawal* back to a jurisdiction default that is `granted` in the US.
   const subjectKey = deriveConsentAnchor(identity, workspaceId, body.identifier);
 
-  for (const [purpose, granted] of Object.entries(body.purposes) as Array<[ConsentPurpose, boolean]>) {
-    ledger.append({
-      workspaceId,
-      subjectKey,
-      purpose,
-      state: granted ? 'granted' : 'denied',
-      source: 'explicit_ui',
-      recordedAt: at,
-      jurisdiction: body.jurisdiction || 'unknown',
-      noticeVersion: body.noticeVersion || 'unversioned',
-    });
-  }
+  const records: ConsentRecord[] = (
+    Object.entries(body.purposes) as Array<[ConsentPurpose, boolean]>
+  ).map(([purpose, granted]) => ({
+    workspaceId,
+    subjectKey,
+    purpose,
+    state: granted ? 'granted' : 'denied',
+    source: 'explicit_ui',
+    recordedAt: at,
+    jurisdiction: body.jurisdiction || 'unknown',
+    noticeVersion: body.noticeVersion || 'unversioned',
+  }));
+  await store.appendConsent(records);
 
-  return c.json({ recorded: true, ledgerHead: ledger.head() });
+  return c.json({ recorded: true, ledgerHead: await store.ledgerHead() });
 });
 
 app.post('/v1/erasure', async (c) => {
-  const workspaceId = workspaceFromRequest(c.req.header('authorization'));
+  const workspaceId = await workspaceFromRequest(c.req.header('authorization'));
   if (!workspaceId) return c.json({ error: 'unauthorized' }, 401);
 
   const body = await c.req.json<{ identifier: string; jurisdiction?: string }>().catch(() => null);
@@ -226,13 +248,20 @@ app.post('/v1/erasure', async (c) => {
   // is the whole bug this anchor exists to prevent.
   let deleted = 0;
   for (const key of keys) {
-    deleted += store.deleteSubject(workspaceId, key);
+    deleted += await store.deleteSubject(workspaceId, key);
   }
-  ledger.withdrawAll(
-    workspaceId,
-    deriveConsentAnchor(identity, workspaceId, body.identifier),
-    body.jurisdiction ?? 'unknown',
-    now,
+  const anchor = deriveConsentAnchor(identity, workspaceId, body.identifier);
+  await store.appendConsent(
+    ALL_PURPOSES.map((purpose) => ({
+      workspaceId,
+      subjectKey: anchor,
+      purpose,
+      state: 'withdrawn' as const,
+      source: 'explicit_ui' as const,
+      recordedAt: now,
+      jurisdiction: body.jurisdiction ?? 'unknown',
+      noticeVersion: 'withdrawal',
+    })),
   );
 
   // Already-published aggregates are not recalled: they are anonymous, contain no
@@ -246,20 +275,20 @@ app.post('/v1/erasure', async (c) => {
   });
 });
 
-app.get('/v1/insights', (c) => {
-  const workspaceId = workspaceFromRequest(c.req.header('authorization'));
+app.get('/v1/insights', async (c) => {
+  const workspaceId = await workspaceFromRequest(c.req.header('authorization'));
   if (!workspaceId) return c.json({ error: 'unauthorized' }, 401);
-  return c.json({ workspaceId, metrics: store.metricsFor(workspaceId) });
+  return c.json({ workspaceId, metrics: await store.metricsFor(workspaceId) });
 });
 
-app.get('/v1/benchmarks', (c) => {
-  const workspaceId = workspaceFromRequest(c.req.header('authorization'));
+app.get('/v1/benchmarks', async (c) => {
+  const workspaceId = await workspaceFromRequest(c.req.header('authorization'));
   if (!workspaceId) return c.json({ error: 'unauthorized' }, 401);
 
   const metricName = c.req.query('metric');
   if (!metricName) return c.json({ error: 'metric query parameter is required' }, 400);
 
-  const profile = store.workspaceProfile(workspaceId);
+  const profile = await store.workspaceProfile(workspaceId);
   if (!profile) return c.json({ error: 'workspace not profiled yet' }, 404);
 
   const cohort: CohortKey = {
@@ -269,7 +298,7 @@ app.get('/v1/benchmarks', (c) => {
     period: c.req.query('period') ?? currentPeriod(),
   };
 
-  const observations = store.observationsForCohort(cohort, metricName);
+  const observations = await store.observationsForCohort(cohort, metricName);
   // Eligibility is two independent facts, and both must hold. The workspace-level flag
   // says the developer signed the co-op addendum; `consentedSubjectCount` says how many
   // of the observation's own subjects granted `coop_licensing` (resolved against the
@@ -277,12 +306,18 @@ app.get('/v1/benchmarks', (c) => {
   // developer's toggle license subjects who had explicitly withdrawn. The gate also
   // enforces the per-subject half itself, so this predicate could not reintroduce that
   // bug even if it regressed.
+  // Co-op eligibility is resolved up front rather than inside the gate predicate, because
+  // the predicate is synchronous by design and the workspace lookup is not.
+  const coopEnrolled = new Set<string>();
+  for (const id of new Set(observations.map((o) => o.workspaceId))) {
+    if (await store.hasCoopConsent(id)) coopEnrolled.add(id);
+  }
   const outcome = gateRelease(
     cohort,
     { name: metricName, lo: 0, hi: 1 },
     observations,
-    (o) => store.hasCoopConsent(o.workspaceId) && o.consentedSubjectCount > 0,
-    ledger.head(),
+    (o) => coopEnrolled.has(o.workspaceId) && o.consentedSubjectCount > 0,
+    await store.ledgerHead(),
     { budget },
   );
 
@@ -292,7 +327,7 @@ app.get('/v1/benchmarks', (c) => {
     return c.json({ available: false, reason: outcome.reason, explanation: outcome.explanation }, 200);
   }
 
-  const yourValue = store.metricValue(workspaceId, metricName);
+  const yourValue = await store.metricValue(workspaceId, metricName);
   if (yourValue === null) {
     return c.json({ available: true, release: outcome.release, yourValue: null });
   }
@@ -307,11 +342,11 @@ app.get('/v1/benchmarks', (c) => {
   });
 });
 
-app.get('/v1/provenance', (c) => {
-  const verification = ledger.verify();
+app.get('/v1/provenance', async (c) => {
+  const verification = await store.verifyLedger();
   return c.json({
-    ledgerHead: ledger.head(),
-    entries: ledger.length,
+    ledgerHead: await store.ledgerHead(),
+    entries: await store.ledgerLength(),
     chainValid: verification.ok,
     ...(verification.ok ? {} : { brokenAt: verification.brokenAt }),
   });

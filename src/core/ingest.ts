@@ -6,7 +6,7 @@
  * the pipeline throws, we drop the event; we never fall back to storing the raw form.
  */
 
-import { ConsentLedger } from './consent.ts';
+import type { ConsentResolver } from './consent.ts';
 import { deriveConsentAnchor, deriveSubjectKey, type IdentityConfig } from './identity.ts';
 import { resolveJurisdiction } from './jurisdiction.ts';
 import { ipToCountry, redactProperties } from './redaction.ts';
@@ -26,7 +26,12 @@ const KNOWN_BUILDERS: readonly BuilderTag[] = [
 
 export interface IngestDeps {
   identity: IdentityConfig;
-  ledger: ConsentLedger;
+  /**
+   * Anything that can answer "which purposes may this subject's data be used for".
+   * `ConsentLedger` in the in-memory build; a `SubjectConsentSnapshot` loaded from
+   * Postgres in the durable one. Ingest never needs the chain itself.
+   */
+  ledger: ConsentResolver;
   /**
    * A country already resolved by the edge platform — Cloudflare's `CF-IPCountry`, or an
    * equivalent header. Presence of this object is what makes a server determination exist;
