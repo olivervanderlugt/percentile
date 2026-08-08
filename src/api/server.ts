@@ -74,13 +74,34 @@ function requestIp(headers: Headers, fallback: string | undefined): string | und
 }
 
 /**
- * Geo lookup used to resolve jurisdiction from the request IP.
+ * Country as determined by the edge platform, from the headers it adds to every request.
  *
- * There is no geo database in this repository, so the default is "not configured" and
- * jurisdiction falls back to the client hint alone — i.e. F-12 stays open until a
- * deployment calls `configureGeoLookup`. Wiring a real MaxMind-style lookup here is the
- * remaining half of B4; it is deliberately injectable rather than bundled so the choice of
- * provider (and its own data-protection posture) is a deployment decision.
+ * This is the half of B4 that makes the fix actually bind. `resolveJurisdiction` needs a
+ * server-side signal to compare the client hint against, and an IP database is a paid
+ * dependency this project does not have. Cloudflare (and Vercel) already report the
+ * country they resolved the connection from, for free, on every request — so the
+ * deployment target supplies the signal and no IP has to be geolocated by us at all.
+ *
+ * Returns `undefined` when there is no platform geo signal, which is different from `null`:
+ * `undefined` means "no server determination exists" (the client hint stands alone, the
+ * residual recorded as VULN-11r), while `null` means "the platform looked and could not
+ * place this request", which fails closed to the strictest posture.
+ *
+ * `XX`, `T1` and the empty string are Cloudflare's own "unknown / Tor" markers and are
+ * deliberately mapped to `null` rather than passed through as a country code.
+ */
+function platformCountry(headers: Headers): string | null | undefined {
+  const raw = headers.get('cf-ipcountry') ?? headers.get('x-vercel-ip-country');
+  if (raw === null) return undefined;
+  const code = raw.trim().toUpperCase();
+  if (!code || code === 'XX' || code === 'T1') return null;
+  return code;
+}
+
+/**
+ * Fallback IP→country lookup for deployments that are not behind an edge reporting country
+ * (a self-hosted Docker/Fly target, say). Deliberately injectable rather than bundled, so
+ * the choice of provider — and its own data-protection posture — is a deployment decision.
  */
 let geoLookup: ((ip: string) => string | null) | undefined;
 
@@ -104,6 +125,8 @@ app.post('/v1/events', async (c) => {
   const results = { accepted: 0, rejected: 0, findings: [] as Array<{ key: string; rule: string }> };
 
   const ip = requestIp(c.req.raw.headers, undefined);
+  const country = platformCountry(c.req.raw.headers);
+  const geo = country === undefined ? undefined : { country };
 
   for (const raw of body.events) {
     // The workspace is taken from the API key, never from the payload — otherwise a
@@ -115,7 +138,7 @@ app.post('/v1/events', async (c) => {
       workspaceId,
       context: { ...raw.context, ip: ip ?? raw.context?.ip },
     };
-    const outcome = ingest(event, { identity, ledger, geoLookup });
+    const outcome = ingest(event, { identity, ledger, geo, geoLookup });
 
     if (!outcome.accepted) {
       results.rejected++;

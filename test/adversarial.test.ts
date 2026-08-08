@@ -37,10 +37,14 @@
  *                           contributor is charged, and one rung is released per
  *                           (workspace, metric, period) (HOLDS-3, HOLDS-4b).
  *   STILL LIVE            : VULN-5, VULN-6, VULN-8, VULN-9, VULN-12, VULN-13, and two
- *                           recorded residuals — VULN-11r (F-12: IP resolution needs a geo
- *                           lookup, and a deployment that wires none is unprotected) and
- *                           VULN-3r (F-3: the per-workspace cap is per *period*, and
- *                           `period` still arrives from `?period=` — that is B6).
+ *                           recorded residuals — VULN-11r (F-12: the resolution needs a
+ *                           server-side geo signal, and a deployment that wires none is
+ *                           unprotected. Narrowed 9 Aug 2026: the edge platform's own
+ *                           country header (CF-IPCountry) now supplies one for free on the
+ *                           deployment target, so it is a deployment-layer risk for other
+ *                           targets rather than the default posture) and VULN-3r (F-3: the
+ *                           per-workspace cap is per *period*, and `period` still arrives
+ *                           from `?period=` — that is B6).
  *   NEW / RESHAPED        : VULN-6 is an adaptive break of count generalisation; VULN-9 is
  *                           the first pass's commercial problem with a completely
  *                           different signature.
@@ -1334,6 +1338,38 @@ describe('HOLDS-J: jurisdiction is resolved from the IP, not the clock (was VULN
     const out = ingest(raw('US', '203.0.113.9'), deps());
     assert.equal(out.accepted, false, 'unverifiable is not the same as permitted');
     assert.equal(out.accepted === false && out.reason, 'no_analytics_consent');
+  });
+
+  test('HOLDS-J5: an edge-reported country binds the fix without any IP database', () => {
+    // The deployment target (Cloudflare Workers) reports the country it resolved the
+    // connection from on every request, for free. Passing it as `geo` is what makes the
+    // server determination exist in production — no MaxMind licence, and the raw IP never
+    // has to be geolocated by us at all.
+    const edge = (country: string | null) => ({ identity: SECRET, ledger: new ConsentLedger(), geo: { country } });
+
+    const spoofed = ingest(raw('US'), edge('NL'));
+    assert.equal(spoofed.accepted, false, 'a Dutch connection cannot declare its way into the US posture');
+    assert.equal(spoofed.accepted === false && spoofed.reason, 'no_analytics_consent');
+
+    const honest = ingest(raw('US'), edge('US'));
+    assert.equal(honest.accepted, true, 'a genuinely US connection still gets the US posture');
+
+    // Cloudflare reports XX/T1 for requests it cannot place, which the server maps to null.
+    // "Looked and could not place" must fail closed, not fall back to believing the client.
+    const unplaceable = ingest(raw('US'), edge(null));
+    assert.equal(unplaceable.accepted, false, 'unplaceable is not the same as permitted');
+  });
+
+  test('HOLDS-J6: an edge country overrides an IP lookup that disagrees', () => {
+    // Both signals wired. The edge saw the connection; the IP in the payload is client-
+    // supplied and is the weaker of the two, so it must not be able to loosen the posture.
+    const out = ingest(raw('US', '8.8.8.8'), {
+      identity: SECRET,
+      ledger: new ConsentLedger(),
+      geo: { country: 'NL' },
+      geoLookup,
+    });
+    assert.equal(out.accepted, false, 'the edge determination wins over a payload IP');
   });
 
   test('VULN-11r: with no geo lookup wired, the client hint still stands alone', () => {
