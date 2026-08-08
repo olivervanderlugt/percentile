@@ -866,8 +866,8 @@ this is done.
 |---|---|---|---|
 | B1 | **BLOCKING** | Gate on the **subject's** `coop_licensing` consent, not the workspace's enrolment flag. Add a consent-derived field to `WorkspaceObservation`; build observations only from events whose `permittedPurposes` include the relevant purpose. Workspace enrolment becomes a necessary, not sufficient, condition | `src/api/server.ts:204`, `src/api/store.ts:52-54`, `src/core/types.ts:120-127` |
 | B2 | **BLOCKING** | Make withdrawal epoch-independent. Store withdrawals against a stable per-(workspace, identifier) key so an epoch flip cannot resurrect consent. Today a withdrawn US subject is re-enrolled after 30 days | `src/core/consent.ts:118-130`, `src/core/identity.ts:22` |
-| B3 | **BLOCKING** | SDK must write nothing to `localStorage` and transmit nothing before a `granted` state exists. Queue in memory only | `src/sdk/browser.ts:95-108, 110-114` |
-| B4 | **BLOCKING** | Resolve jurisdiction **server-side** from IP; where client hint and server determination differ, apply the stricter posture. Stop trusting `raw.context.jurisdiction` | `src/sdk/browser.ts:43-54`, `src/core/ingest.ts:60` |
+| B3 | ~~**BLOCKING**~~ **done 8 Aug 2026** | SDK must write nothing to `localStorage` and transmit nothing before a `granted` state exists. Queue in memory only | `src/sdk/browser.ts:95-108, 110-114` — see note below |
+| B4 | ~~**BLOCKING**~~ **done in code 8 Aug 2026, deployment wiring outstanding** | Resolve jurisdiction **server-side** from IP; where client hint and server determination differ, apply the stricter posture. Stop trusting `raw.context.jurisdiction` | `src/sdk/browser.ts:43-54`, `src/core/ingest.ts:60` — see note below |
 | B5 | **BLOCKING** | Replace Laplace-on-quantiles with the exponential mechanism, **or** publish only DP means and DP counts and drop the percentile ladder from licensed output | `src/core/privacy/release-gate.ts:119-132` |
 | B6 | **BLOCKING** | Persist the ε budget (Postgres, not a `Map`); key it **per cohort per period across all metrics**; reject caller-supplied `period` values outside the current window | `src/core/privacy/differential-privacy.ts:76`, `release-gate.ts:107`, `src/api/server.ts:41,196` |
 | B7 | **BLOCKING** | Publish the CCPA § 1798.140(m)(2) **public commitment** not to reidentify, and add § 1798.140(m)(3) **contractual obligations** to the licence template. Both are preconditions for the deidentified/aggregate exemption you are relying on | website + new licence template |
@@ -888,6 +888,69 @@ this is done.
 | A4 | ADVISORY | Make `PERCENTILE_RETENTION_DAYS` (400) a per-workspace setting — it is the developer's call as controller | `.env.example`, store |
 | A5 | ADVISORY | Fund the external re-identification audit `docs/08` already proposes, **after** B5/B6, and publish it. Stakeholders at the EDPB's December 2025 event stressed third-party audits and re-evaluation every 2–3 years | — |
 | A6 | ADVISORY | Respond to the Guidelines 02/2026 consultation (open to **30 October 2026**). A consent-first co-op is a sympathetic fact pattern and the contextual approach is exactly what you need upheld | — |
+
+---
+
+## Status of the blocking items
+
+### B3 — status update, 8 August 2026: **done**
+
+`src/sdk/browser.ts`. The constructor no longer calls `#loadIdentifier()`. A `Percentile`
+instance starts in `consentState: 'unknown'` and in that state touches neither terminal
+storage nor the network: no identifier is minted, `localStorage` is not written *or read*
+(Article 5(3) covers access, not only storage), `flush()` returns immediately, and
+auto-capture feeds an in-memory queue capped at 1000 events. Queued events carry no
+identifier at all — one is stamped at transmission, which is the first moment one lawfully
+exists.
+
+`consent({ product_analytics: true })` is what promotes the instance: it establishes the
+identifier, POSTs the decision, then flushes. A refusal discards the queue, erases the
+stored id and is final for that instance; a refusal that was never a grant opens no
+connection and touches no key. Under a GPC/DNT signal an explicit grant still mints only an
+ephemeral id, because a banner click does not retract a header the browser is still sending.
+
+This closes the §6(a) defect. Note what it does **not** close: §6(d) — GPC is still honoured
+per-request and never written to the ledger (I3) — and §6(c), the epoch-independence of
+withdrawal (B2). Both are untouched by this change.
+
+Evidence: `test/sdk-consent.test.ts`, 7 tests, verified failing against the previous SDK.
+
+### B4 — status update, 8 August 2026: **done in code; deployment wiring outstanding**
+
+New `src/core/jurisdiction.ts`. `ingest.ts` resolves the posture from the country the
+request IP places the subject in and applies the **stricter** of client hint and server
+determination. Strictness is read off `DEFAULT_POSTURE`: `EU` / `UK` / `unknown` rank
+together (their postures are identical), then `US-CA`, then `US`; ties go to the server,
+which is the signal the subject does not control.
+
+The rule runs **both ways**, which matters twice over. A European on a US IP keeps the EU
+posture. And because country-level geography cannot see California, a `US-CA` hint survives
+a plain-`US` IP — the alternative would make the CCPA posture unreachable for every
+Californian, which would have been a worse outcome than the defect. Unknown country codes
+and unplaceable IPs resolve to `unknown`, the strictest rank, so an unverifiable request
+fails closed. `src/api/server.ts` now takes the IP from `x-forwarded-for` / `x-real-ip`
+rather than the event payload, since a payload IP is exactly as forgeable as the
+jurisdiction string it replaces.
+
+**What is not done.** The resolution needs a geo lookup, `IngestDeps.geoLookup` is optional,
+and this repository ships no geo database — so a deployment that never calls
+`configureGeoLookup()` falls back to the client hint and keeps the original hole. The code
+path is fixed; the deployment is not. **Do not treat B4 as closed for the purposes of a data
+licence until a lookup is wired in production and the fallback is removed.** Recorded in the
+adversarial suite as `VULN-11r` so it stays visible rather than becoming folklore.
+
+Evidence: `HOLDS-J1`–`J4` in `test/adversarial.test.ts` (converted from `VULN-11`), three of
+which fail against the previous ingest.
+
+### B6 — partially anticipated by the F-3 work, 8 August 2026
+
+Not done, and still **BLOCKING**. Recording the interaction because the F-3 fix changed what
+B6 has left to do. The ε budget is now keyed on the contributing population and a registry
+metric id rather than on `cohortKeyString(cohort) :: metric.name`, so the "key it per cohort
+per period across all metrics" half is superseded by something stricter. What remains is
+unchanged: the budget is still an in-process `Map` that a deploy resets, and `period` still
+reaches the gate from `?period=` with no check against the calendar — so the per-workspace
+cap, which is *per period*, still admits a made-up period label. See `VULN-3r`.
 
 ---
 

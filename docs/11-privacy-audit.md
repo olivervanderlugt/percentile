@@ -12,6 +12,16 @@ caller's predicate. The `VULN-10` reproductions are converted to `HOLDS-11` guar
 suite's convention. One residual stays open — recorded in the F-2 section below. **F-8 is
 now the head of the queue.**
 
+**Update, 8 August 2026 — F-3 and F-4 are fixed, F-12 is fixed in code.** The ε budget is
+keyed on the contributing population and a registry metric id instead of on
+`cohortKeyString(cohort) :: metric.name`; a per-workspace ε ledger charges every contributor
+on every release including it, capped at 1.0 per workspace per period; and at most one rung
+per (workspace, metric, period) is released. `VULN-3` and `VULN-3b` are converted to
+`HOLDS-3` and `HOLDS-4b`; `HOLDS-C0` is unchanged and still passes. Ingest also now resolves
+jurisdiction from the request IP and takes the stricter of hint and determination (F-12,
+`VULN-11` → `HOLDS-J`). Two residuals are recorded rather than absorbed — `VULN-3r` and
+`VULN-11r` — in the sections below. **F-16 remains the head of the queue.**
+
 **Update, 7 August 2026 — F-8 is fixed.** Step 4 of the gate now collapses eligible rows to
 one value per workspace (the `subjectCount`-weighted mean of that workspace's rows) before
 either noise mechanism runs, and asserts one row per contributor against the k-anonymity
@@ -124,13 +134,13 @@ Also verified as sound in this pass and newly guarded:
 |---|---|---|---|---|
 | F-2 | Co-op release never consults per-subject consent | **Critical** | No | **fixed post-audit (6 Aug 2026)** |
 | F-8 | Privacy unit is a row; declared unit is a workspace | **Critical** | No | **fixed post-audit (7 Aug 2026)** |
-| F-3 | Privacy budget keyed on attacker-supplied metadata | **High** | Yes | unchanged |
-| F-4 | Coarsening ladder multiplies ε over nested populations | **High** | Yes | partly mitigated |
+| F-3 | Privacy budget keyed on attacker-supplied metadata | **High** | No | **fixed post-audit (8 Aug 2026)**, one residual |
+| F-4 | Coarsening ladder multiplies ε over nested populations | **High** | No | **fixed post-audit (8 Aug 2026)** |
 | F-6 | Suppression path is a free, exact, unbudgeted oracle | **High** | Yes | **relatively worse** |
 | F-16 | Count generalisation is invertible by an adaptive adversary | **High** | Yes | **new** |
 | F-11 | Ladder carries no information below ~10,000 contributors | **High (product)** | n/a | **reshaped** |
 | F-9 | k-anonymity thresholds caller-overridable with no floor | Medium | Yes | **harder to detect** |
-| F-12 | Jurisdiction self-declared, never cross-checked | Medium | Yes | unchanged |
+| F-12 | Jurisdiction self-declared, never cross-checked | Medium | No | **fixed in code (8 Aug 2026)**, needs a geo lookup wired |
 | F-13 | Redaction bypasses | Medium | Yes | unchanged |
 | F-16b | Passive ladder-crossing detection | Low | Yes | new (accepted concession) |
 | F-10R | Provenance stamp is unsigned and has no verifier | Low | Yes | residual |
@@ -284,7 +294,40 @@ it. Add a hard `MAX_ROWS_PER_CONTRIBUTOR` assertion so a future caller cannot re
 
 ### F-3 — The privacy budget is keyed on attacker-supplied metadata
 
-**Severity: High. Unchanged.** `src/core/privacy/release-gate.ts:128`.
+**Severity: High. Fixed post-audit.** `src/core/privacy/release-gate.ts:128`.
+
+> **Status update, 8 August 2026 — fixed as prescribed, with one residual.** All three
+> prescribed changes landed.
+>
+> 1. The key is now `sha256(sorted distinct contributing workspaceIds) :: metricId`. Both
+>    halves of the old key were caller-supplied; the population is not. The key deliberately
+>    contains **no period** — a key holding the caller's period label is a key the caller can
+>    rotate, which is the whole finding.
+> 2. `WorkspaceEpsilonLedger` in `differential-privacy.ts` charges every contributing
+>    workspace the release's full ε, capped at 1.0 per workspace per period, all-or-nothing.
+>    A release that would put any single contributor over its cap is refused rather than
+>    partially charged.
+> 3. `METRIC_REGISTRY` resolves `metric.name` to a fixed id, folding whitespace, case and
+>    `-`/`_` variants onto one entry; an unregistered name is refused (`unknown_metric`)
+>    rather than opening a budget line by existing. The registry also owns `lo`/`hi`, since
+>    the domain is the mean's sensitivity and the mechanisms' clamp — a caller passing
+>    different bounds is refused (`metric_domain_mismatch`) rather than silently overridden.
+>
+> Re-running the measurements: the 50-varied-periods attack now yields **10** releases, not
+> 50, and the whitespace-renaming attack yields **10**, not 50. `VULN-3`'s three
+> reproductions are converted to `HOLDS-3a`–`3e`, verified red against the old keying.
+>
+> Refusal prose is deliberately coarse. A refusal naming the workspace at its cap, or the
+> rung already claimed, would be a fresh oracle of exactly F-6's shape.
+>
+> **Residual — `VULN-3r`.** The per-workspace cap is *per period*, as prescribed, but
+> `period` still reaches the gate from `?period=` with nothing checking it against the
+> calendar, so a made-up label still opens a fresh per-workspace ledger line. In practice the
+> population budget is what stops the rotation attack; the per-workspace ledger taken alone
+> does not. Closing it means rejecting out-of-window periods and persisting spend — B6 in
+> docs/10, and F-15 here. Note this also means the budget **never refreshes** for a genuine
+> new period, because the population key is period-free: that is the fail-closed direction,
+> but it is a product problem that B6 has to resolve properly.
 
 ```ts
 const budgetKey = `${cohortKeyString(cohort)}::${metric.name}`;
@@ -300,7 +343,7 @@ This is now load-bearing for two other findings — F-8's averaging attack and F
 binary search both need many queries, and this is where they get them. Fixing F-3 does not
 remove either attack but raises their cost by an order of magnitude.
 
-**Tests:** `VULN-3` (3).
+**Tests:** `HOLDS-3a`–`3e` (5, converted from `VULN-3`), plus `VULN-3r` for the residual.
 
 **Fix.** In `src/core/privacy/release-gate.ts`: (1) derive the budget key from the
 population — `sha256(sorted distinct workspaceIds) + '::' + metricId`; (2) maintain a
@@ -312,7 +355,28 @@ resolve `MetricSpec` from a fixed registry so a metric cannot be renamed into a 
 
 ### F-4 — The coarsening ladder multiplies epsilon over nested populations
 
-**Severity: High. Partly mitigated.** `src/core/aggregate/rollup.ts:410`.
+**Severity: High. Fixed post-audit.** `src/core/aggregate/rollup.ts:410`.
+
+> **Status update, 8 August 2026 — fixed as prescribed.** Both halves landed.
+>
+> The per-workspace ε ledger from F-3 fixes the accounting as a side effect, exactly as
+> predicted: the four rungs reach the same workspaces, so they reach the same ledger lines,
+> and nesting is priced once rather than four times.
+>
+> Pricing it correctly is not the same as permitting it, so `CohortExclusivityLedger` also
+> makes `narrowestReleasableCohort`'s selection **binding**: at most one rung per
+> (workspace, metric, period), claimed by the first release to include the workspace. A
+> later release under a different cohort label containing the same workspace is refused
+> (`cohort_rung_already_released`). `narrowestReleasableCohort` takes the ledger and skips
+> rungs whose contributors are already published elsewhere — without that the walk keeps
+> selecting a rung the gate then refuses, and the developer sees a benchmark that never
+> resolves for reasons nobody can explain.
+>
+> Re-running the measurement: the four rungs now yield **10** releases in total, not 40, and
+> `budget.cohorts.claimedLabel()` names the rung the core apps are published under.
+> `VULN-3b`'s two reproductions are converted to `HOLDS-4b1`–`4b3`, verified red against the
+> old keying. `HOLDS-C0` — the count-generalisation improvement recorded below — is
+> unchanged and still passes.
 
 `coarsen()` returns four strictly nested cohorts: `exact ⊂ all_builders ⊂
 all_builders_all_sizes ⊂ all_ai_built_apps`. Members of the narrow rung belong to all four
@@ -325,7 +389,7 @@ total of the ring between them (1000 / 1200 / 1400). Count generalisation blunts
 four rungs now publish 1000 / 2500 / 2500 / 5000, and two of them collide. Recorded as
 `HOLDS-C0` so it cannot silently regress.
 
-**Tests:** `VULN-3b` (2 vuln + 1 holds).
+**Tests:** `HOLDS-4b1`–`4b3` (3, converted from `VULN-3b`), with `HOLDS-C0` unchanged.
 
 **Fix.** The per-workspace epsilon ledger from F-3 fixes this as a side effect. Additionally
 make `narrowestReleasableCohort`'s selection binding: release at most one rung per
@@ -532,7 +596,35 @@ subjects, `Math.min` for `maxContributorShare`. Better: delete the options.
 
 ### F-12 — Jurisdiction is self-declared and never cross-checked
 
-**Severity: Medium. Unchanged.** `src/core/ingest.ts:60`.
+**Severity: Medium. Fixed in code post-audit; deployment wiring outstanding.**
+`src/core/ingest.ts:60`.
+
+> **Status update, 8 August 2026 — fixed as prescribed, with one residual.** New
+> `src/core/jurisdiction.ts`. Ingest resolves the posture from the country the request IP
+> places the subject in and applies the **stricter** of client hint and server determination.
+> Strictness is read off `DEFAULT_POSTURE`: `EU` / `UK` / `unknown` rank together (their
+> postures are identical), then `US-CA`, then `US`; ties go to the server, the signal the
+> subject does not control. The lookup is a `Map`, so a `__proto__`-shaped jurisdiction
+> cannot resolve to something truthy off `Object.prototype`.
+>
+> The rule runs **both ways**, deliberately. A European on a US IP keeps the EU posture, and
+> a `US-CA` hint survives a plain-`US` IP — country-level geography cannot see California, so
+> the one-way reading would have made the CCPA posture unreachable for every Californian.
+> Unknown country codes and unplaceable IPs resolve to `unknown`, the strictest rank, so an
+> unverifiable request fails closed. `src/api/server.ts` takes the IP from `x-forwarded-for` /
+> `x-real-ip` rather than the payload, since a payload IP is as forgeable as the string it
+> replaces.
+>
+> The verification above reproduces exactly: declared `US` from `145.100.1.1` (NL) is now
+> refused `no_analytics_consent`, and a genuinely US IP still gets the US posture.
+> `VULN-11` is converted to `HOLDS-J1`–`J4`, three of which fail against the old ingest.
+>
+> **Residual — `VULN-11r`.** The resolution needs a geo lookup, `IngestDeps.geoLookup` is
+> optional, and this repository ships no geo database, so a deployment that never calls
+> `configureGeoLookup()` falls back to the client hint and keeps the original hole. The code
+> path is fixed; the deployment is not. Failing closed when no lookup is configured would
+> refuse all traffic until one is wired, which is the correct posture but a decision for
+> whoever operates the service — recorded here rather than taken unilaterally.
 
 The value comes from the SDK payload. `ipToCountry` exists at `src/core/redaction.ts:128` and
 the IP is on the same request, but nothing compares them. Verified with one identical event,
@@ -542,7 +634,7 @@ declared `US` → accepted with `['product_analytics', 'benchmark_contribution']
 **Holds:** `coop_licensing` still defaults to `denied` under every posture including the
 fallback, so this does not by itself reach the co-op — F-2 is what does that.
 
-**Tests:** `VULN-11` (1 vuln + 2 holds).
+**Tests:** `HOLDS-J1`–`J4` (4, converted from `VULN-11`), plus `VULN-11r` for the residual and the two original holds.
 
 **Fix.** `src/core/ingest.ts:60` — resolve jurisdiction from `ipToCountry(raw.context.ip)` and
 take the **stricter** of declared and derived.
@@ -728,7 +820,9 @@ Attacks attempted in this pass that failed. Each is now a regression guard.
 3. **F-16** — stop publishing a deterministic function of an attacker-movable count. Prefer
    the k-threshold band; otherwise `noisyCount` on its own ε line, noised before snapping.
 4. **F-3 / F-4** — per-workspace epsilon ledger keyed on population, not label. This also
-   restores the bound that F-16b's concession relies on.
+   restores the bound that F-16b's concession relies on. *(Done, 8 August 2026. The bound
+   F-16b relies on is restored only as far as `period` is trustworthy, which it is not yet —
+   see F-3's residual and B6 in docs/10.)*
 5. **F-11** — decide between a shorter ladder, a larger ε per query, and a larger minimum
    cohort. Option 1 is free and takes effect immediately; the plan currently assumes a
    five-point ladder is affordable at k=10, and it is not.
@@ -750,7 +844,7 @@ npm run typecheck
 npm test
 ```
 
-`test/adversarial.test.ts` contributes 67 tests. Statistical attacks use enough trials that
+`test/adversarial.test.ts` contributes 77 tests. Statistical attacks use enough trials that
 each assertion margin is several standard errors wide; the file was run 12 consecutive times
 with no flakes. A `VULN-n` test that starts *failing* most likely means the hole was fixed —
 convert it to a `HOLDS-n` guard and record the fix, as was done for F-1, F-5, F-7 and F-10 in
