@@ -25,6 +25,8 @@ import { PrivacyBudget } from '../core/privacy/differential-privacy.ts';
 import { compare } from '../core/aggregate/benchmarks.ts';
 import { createStore } from './store-factory.ts';
 import { hashApiKey } from './api-key.ts';
+import { registerAuthRoutes, type AuthDeps } from './auth-routes.ts';
+import { INGEST_LIMIT, RateLimiter } from './rate-limit.ts';
 import type { CohortKey, ConsentPurpose, ConsentRecord, RawEvent } from '../core/types.ts';
 
 const ROOT_SECRET = process.env.PERCENTILE_ROOT_SECRET ?? '';
@@ -39,6 +41,14 @@ if (!ROOT_SECRET || ROOT_SECRET.length < 32) {
 const identity = { rootSecret: ROOT_SECRET };
 const { store, kind: storeKind } = createStore();
 const budget = new PrivacyBudget();
+const limiter = new RateLimiter();
+
+/**
+ * Cookies are Secure unless explicitly told otherwise. The opt-out exists because a Secure
+ * cookie is silently dropped over plain http, and the resulting bug looks like "login does
+ * nothing" rather than like a configuration mistake.
+ */
+const SECURE_COOKIES = process.env.PERCENTILE_INSECURE_COOKIES !== '1';
 
 /** Purposes withdrawn together by the erasure endpoint, in ledger order. */
 const ALL_PURPOSES: ConsentPurpose[] = [
@@ -48,6 +58,14 @@ const ALL_PURPOSES: ConsentPurpose[] = [
 ];
 
 export const app = new Hono();
+
+const authDeps: AuthDeps = {
+  store,
+  rootSecret: ROOT_SECRET,
+  limiter,
+  secureCookies: SECURE_COOKIES,
+};
+registerAuthRoutes(app, authDeps);
 
 /**
  * Resolve the workspace from the presented API key.
@@ -130,6 +148,17 @@ app.get('/health', async (c) =>
 app.post('/v1/events', async (c) => {
   const workspaceId = await workspaceFromRequest(c.req.header('authorization'));
   if (!workspaceId) return c.json({ error: 'unauthorized' }, 401);
+
+  // Keyed on the presented key's digest, not the workspace, so revoking a leaked key that
+  // is being hammered also drops its share of the budget.
+  const gate = limiter.check(
+    `ingest:${hashApiKey(c.req.header('authorization')!.slice(7).trim())}`,
+    INGEST_LIMIT,
+  );
+  if (!gate.allowed) {
+    c.header('retry-after', String(gate.retryAfter));
+    return c.json({ error: 'rate limit exceeded', retryAfter: gate.retryAfter }, 429);
+  }
 
   const body = await c.req.json<{ events: RawEvent[] }>().catch(() => null);
   if (!body?.events || !Array.isArray(body.events)) {
