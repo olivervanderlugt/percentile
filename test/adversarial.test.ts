@@ -29,8 +29,12 @@
  *                           toggle instead of per-subject coop_licensing (HOLDS-11); and
  *                           fourth pass — the row-stuffing DP violation, F-8: the gate now
  *                           collapses to one value per workspace before the noise
- *                           mechanisms (HOLDS-12).
- *   STILL LIVE            : VULN-3, VULN-3b, VULN-5, VULN-8, VULN-9, VULN-11..13.
+ *                           mechanisms (HOLDS-12); and fifth pass — the clock-declared
+ *                           jurisdiction, F-12: ingest now resolves the posture from the
+ *                           request IP and applies the stricter of the two (HOLDS-J).
+ *   STILL LIVE            : VULN-3, VULN-3b, VULN-5, VULN-8, VULN-9, VULN-12, VULN-13, and
+ *                           VULN-11r — the residual of F-12: the IP resolution needs a geo
+ *                           lookup, and a deployment that wires none is unprotected.
  *   NEW / RESHAPED        : VULN-6 is an adaptive break of count generalisation; VULN-9 is
  *                           the first pass's commercial problem with a completely
  *                           different signature.
@@ -1042,30 +1046,117 @@ describe('HOLDS-11: the release path now counts per-subject coop_licensing conse
   });
 });
 
-describe('VULN-11: the strict EU posture is opt-out by string', () => {
-  const raw = (jurisdiction: string): RawEvent => ({
+describe('HOLDS-J: jurisdiction is resolved from the IP, not the clock (was VULN-11)', () => {
+  /**
+   * Was VULN-11 / F-12. `detectJurisdiction()` in the SDK reads the browser timezone and
+   * `ingest.ts` trusted `raw.context.jurisdiction` verbatim, so setting a clock to
+   * America/New_York bought the US posture — where `product_analytics` and
+   * `benchmark_contribution` both default to `granted` with no consent record in
+   * existence. One string flip moved the same person from refused to benchmark-eligible.
+   *
+   * Fixed 8 Aug 2026: `src/core/jurisdiction.ts` resolves the posture from the country the
+   * request IP places the subject in, the client hint is advisory, and where the two
+   * disagree the STRICTER posture applies — in both directions, so a client may volunteer
+   * a stricter jurisdiction than its IP suggests and keep it.
+   *
+   * `VULN-11r` below records what is still open: the resolution needs a geo lookup, and a
+   * deployment that wires none falls back to the hint alone.
+   */
+  const raw = (jurisdiction: string, ip = '145.100.1.1'): RawEvent => ({
     workspaceId: 'ws1',
-    eventId: `e_${jurisdiction}`,
+    eventId: `e_${jurisdiction}_${ip}`,
     name: 'signup_completed',
     occurredAt: '2026-07-15T10:00:00Z',
     identifier: 'alice',
     properties: {},
-    context: { jurisdiction, ip: '145.100.1.1', builder: 'lovable' },
+    context: { jurisdiction, ip, builder: 'lovable' },
   });
 
-  test('VULN: one string flip moves the same user from denied to benchmark-eligible', () => {
-    const deps = { identity: SECRET, ledger: new ConsentLedger() };
-    const eu = ingest(raw('EU'), deps);
-    const us = ingest(raw('US'), deps);
+  /** A stand-in geo database. NL is in the EEA, so 145.100.1.1 resolves to the EU posture. */
+  const geoLookup = (ip: string): string | null =>
+    ({ '145.100.1.1': 'NL', '8.8.8.8': 'US', '51.36.0.1': 'GB' })[ip] ?? null;
+
+  const deps = () => ({ identity: SECRET, ledger: new ConsentLedger(), geoLookup });
+
+  test('HOLDS-J1: an event declaring US from an EU-resolved IP is handled under EU rules', () => {
+    const out = ingest(raw('US'), deps());
+
+    assert.equal(out.accepted, false, 'the US posture was not available to a Dutch IP');
+    assert.equal(
+      out.accepted === false && out.reason,
+      'no_analytics_consent',
+      'EU rules applied: product_analytics is `unknown` without an explicit grant',
+    );
+
+    // The control: the same event under the same posture the attacker was trying to reach.
+    const honest = ingest(raw('US', '8.8.8.8'), deps());
+    assert.equal(honest.accepted, true, 'a genuinely US IP still gets the US posture');
+    assert.deepEqual(honest.accepted === true && honest.event.permittedPurposes, [
+      'product_analytics',
+      'benchmark_contribution',
+    ]);
+  });
+
+  test('HOLDS-J2: the resolved jurisdiction, not the declared one, is what is persisted', () => {
+    const out = ingest(raw('US'), deps());
+    assert.equal(out.accepted, false);
+
+    // Grant consent under the EU posture and the event flows — carrying 'EU', so every
+    // downstream consumer sees the jurisdiction the subject is actually in.
+    const ledger = new ConsentLedger();
+    ledger.append({
+      workspaceId: 'ws1',
+      subjectKey: deriveConsentAnchor(SECRET, 'ws1', 'alice'),
+      purpose: 'product_analytics',
+      state: 'granted',
+      source: 'explicit_ui',
+      recordedAt: '2026-07-15T09:00:00Z',
+      jurisdiction: 'EU',
+      noticeVersion: 'v1',
+    });
+    const granted = ingest(raw('US'), { identity: SECRET, ledger, geoLookup });
+    assert.equal(granted.accepted, true);
+    assert.equal(
+      granted.accepted === true && granted.event.jurisdiction,
+      'EU',
+      'the declared US label does not survive onto the stored event',
+    );
+  });
+
+  test('HOLDS-J3: strictness runs both ways — a stricter hint is never downgraded by its IP', () => {
+    // A European on holiday in the US: the hint is stricter than the IP, so the hint wins.
+    const holiday = ingest(raw('EU', '8.8.8.8'), deps());
+    assert.equal(holiday.accepted, false);
+    assert.equal(holiday.accepted === false && holiday.reason, 'no_analytics_consent');
+
+    // Country-level geo cannot see California, so US-CA must survive a plain-US IP or the
+    // CCPA posture would be unreachable for every Californian.
+    const ledger = new ConsentLedger();
+    const ca = ingest(raw('US-CA', '8.8.8.8'), { identity: SECRET, ledger, geoLookup });
+    assert.equal(ca.accepted, true);
+    assert.equal(ca.accepted === true && ca.event.jurisdiction, 'US-CA');
+  });
+
+  test('HOLDS-J4: an IP the geo database cannot place fails closed', () => {
+    const out = ingest(raw('US', '203.0.113.9'), deps());
+    assert.equal(out.accepted, false, 'unverifiable is not the same as permitted');
+    assert.equal(out.accepted === false && out.reason, 'no_analytics_consent');
+  });
+
+  test('VULN-11r: with no geo lookup wired, the client hint still stands alone', () => {
+    // The residual. `IngestDeps.geoLookup` is optional and this repository ships no geo
+    // database, so a deployment that configures none keeps the original hole: the code
+    // path is fixed, the deployment is not. Recorded against F-12 in docs/11.
+    const noGeo = { identity: SECRET, ledger: new ConsentLedger() };
+    const eu = ingest(raw('EU'), noGeo);
+    const us = ingest(raw('US'), noGeo);
 
     assert.equal(eu.accepted, false);
-    assert.equal(eu.accepted === false && eu.reason, 'no_analytics_consent');
-    assert.equal(us.accepted, true);
-    assert.deepEqual(
-      us.accepted === true && us.event.permittedPurposes,
-      ['product_analytics', 'benchmark_contribution'],
-      'same person, same IP, same request — relabelled and now in the benchmark pool',
-    );
+    assert.equal(us.accepted, true, 'same person, same IP — still relabelled into the benchmark pool');
+    assert.deepEqual(us.accepted === true && us.event.permittedPurposes, [
+      'product_analytics',
+      'benchmark_contribution',
+    ]);
   });
 
   test('HOLDS: coop_licensing still defaults to denied in every posture', () => {

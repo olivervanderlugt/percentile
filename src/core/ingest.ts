@@ -8,6 +8,7 @@
 
 import { ConsentLedger } from './consent.ts';
 import { deriveConsentAnchor, deriveSubjectKey, type IdentityConfig } from './identity.ts';
+import { resolveJurisdiction } from './jurisdiction.ts';
 import { ipToCountry, redactProperties } from './redaction.ts';
 import type { BuilderTag, CleanEvent, ConsentPurpose, RawEvent } from './types.ts';
 
@@ -26,7 +27,14 @@ const KNOWN_BUILDERS: readonly BuilderTag[] = [
 export interface IngestDeps {
   identity: IdentityConfig;
   ledger: ConsentLedger;
-  /** Injected so ingest stays pure and testable without a geo database. */
+  /**
+   * Injected so ingest stays pure and testable without a geo database.
+   *
+   * This is also what makes the jurisdiction determination server-side (B4). Without it
+   * there is no server determination and `raw.context.jurisdiction` stands alone — the
+   * pre-fix behaviour — so a deployment that omits it keeps the hole open. Recorded as the
+   * residual against F-12 in docs/11-privacy-audit.md.
+   */
   geoLookup?: (ip: string) => string | null;
 }
 
@@ -62,7 +70,19 @@ export function ingest(raw: RawEvent, deps: IngestDeps): IngestOutcome {
   // deriveConsentAnchor. The event itself is still stored under the rotating key.
   const consentAnchor = deriveConsentAnchor(deps.identity, raw.workspaceId, raw.identifier);
 
-  const jurisdiction = raw.context?.jurisdiction || 'unknown';
+  // Jurisdiction is resolved server-side from the request IP and the client hint is
+  // advisory (B4 / F-12). The hint is a browser timezone: anyone can set a clock to
+  // America/New_York and buy the US posture, where product_analytics and
+  // benchmark_contribution both default to 'granted' with no consent record at all.
+  // Where the two disagree the stricter posture wins, in both directions — a client may
+  // volunteer a stricter jurisdiction than its IP suggests and keep it.
+  const country = deps.geoLookup ? ipToCountry(raw.context?.ip, deps.geoLookup) : null;
+  const { jurisdiction } = resolveJurisdiction({
+    clientHint: raw.context?.jurisdiction,
+    serverCountry: country,
+    geoAvailable: Boolean(deps.geoLookup),
+  });
+
   const permittedPurposes: ConsentPurpose[] = deps.ledger.permittedPurposes(
     raw.workspaceId,
     consentAnchor,
@@ -78,8 +98,6 @@ export function ingest(raw: RawEvent, deps: IngestDeps): IngestOutcome {
   const builder = KNOWN_BUILDERS.includes(raw.context?.builder as BuilderTag)
     ? (raw.context!.builder as BuilderTag)
     : 'unknown';
-
-  const country = deps.geoLookup ? ipToCountry(raw.context?.ip, deps.geoLookup) : null;
 
   return {
     accepted: true,
