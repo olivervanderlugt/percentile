@@ -14,17 +14,20 @@
  *   GET  /v1/provenance    verify the consent ledger and fetch its head commitment
  */
 
-import { serve } from '@hono/node-server';
 import { Hono } from 'hono';
 
-import { ConsentLedger } from '../core/consent.ts';
+import { SubjectConsentSnapshot } from '../core/consent.ts';
 import { ingest } from '../core/ingest.ts';
 import { deriveConsentAnchor, subjectKeysForRetentionWindow } from '../core/identity.ts';
 import { gateRelease } from '../core/privacy/release-gate.ts';
 import { PrivacyBudget } from '../core/privacy/differential-privacy.ts';
 import { compare } from '../core/aggregate/benchmarks.ts';
-import { MemoryStore } from './store.ts';
-import type { CohortKey, ConsentPurpose, RawEvent } from '../core/types.ts';
+import { createStore } from './store-factory.ts';
+import { hashApiKey } from './api-key.ts';
+import { registerAuthRoutes, type AuthDeps } from './auth-routes.ts';
+import { registerDashboardRoutes } from './dashboard-routes.ts';
+import { INGEST_LIMIT, RateLimiter } from './rate-limit.ts';
+import type { CohortKey, ConsentPurpose, ConsentRecord, RawEvent } from '../core/types.ts';
 
 const ROOT_SECRET = process.env.PERCENTILE_ROOT_SECRET ?? '';
 const RETENTION_DAYS = Number(process.env.PERCENTILE_RETENTION_DAYS ?? 400);
@@ -36,17 +39,54 @@ if (!ROOT_SECRET || ROOT_SECRET.length < 32) {
 }
 
 const identity = { rootSecret: ROOT_SECRET };
-const ledger = new ConsentLedger();
-const store = new MemoryStore();
+const { store, kind: storeKind } = createStore();
 const budget = new PrivacyBudget();
+const limiter = new RateLimiter();
+
+/**
+ * Cookies are Secure unless explicitly told otherwise. The opt-out exists because a Secure
+ * cookie is silently dropped over plain http, and the resulting bug looks like "login does
+ * nothing" rather than like a configuration mistake.
+ */
+const SECURE_COOKIES = process.env.PERCENTILE_INSECURE_COOKIES !== '1';
+
+/** Purposes withdrawn together by the erasure endpoint, in ledger order. */
+const ALL_PURPOSES: ConsentPurpose[] = [
+  'product_analytics',
+  'benchmark_contribution',
+  'coop_licensing',
+];
 
 export const app = new Hono();
 
-/** Resolve the workspace from the ingest key. Real impl: hashed key lookup + rate limit. */
-function workspaceFromRequest(authorization: string | undefined): string | null {
+const authDeps: AuthDeps = {
+  store,
+  rootSecret: ROOT_SECRET,
+  limiter,
+  secureCookies: SECURE_COOKIES,
+};
+registerAuthRoutes(app, authDeps);
+
+// The four pages plus the public scanner. Registered after the auth endpoints so the form
+// targets exist, and kept in their own module so this file stays a readable list of the API.
+registerDashboardRoutes(app, {
+  ...authDeps,
+  limiter,
+  endpoint: process.env.PERCENTILE_PUBLIC_URL ?? 'https://percentile.example.workers.dev',
+});
+
+/**
+ * Resolve the workspace from the presented API key.
+ *
+ * The key is hashed before lookup and only its digest is ever stored, so the table cannot
+ * be read back into working credentials. Rate limiting is applied by the caller — see
+ * `rateLimit()` in `auth.ts` — because it needs the key identity this returns.
+ */
+async function workspaceFromRequest(authorization: string | undefined): Promise<string | null> {
   if (!authorization?.startsWith('Bearer ')) return null;
   const key = authorization.slice(7).trim();
-  return key ? store.workspaceForKey(key) : null;
+  if (!key) return null;
+  return store.workspaceForKeyHash(hashApiKey(key));
 }
 
 /**
@@ -74,13 +114,34 @@ function requestIp(headers: Headers, fallback: string | undefined): string | und
 }
 
 /**
- * Geo lookup used to resolve jurisdiction from the request IP.
+ * Country as determined by the edge platform, from the headers it adds to every request.
  *
- * There is no geo database in this repository, so the default is "not configured" and
- * jurisdiction falls back to the client hint alone — i.e. F-12 stays open until a
- * deployment calls `configureGeoLookup`. Wiring a real MaxMind-style lookup here is the
- * remaining half of B4; it is deliberately injectable rather than bundled so the choice of
- * provider (and its own data-protection posture) is a deployment decision.
+ * This is the half of B4 that makes the fix actually bind. `resolveJurisdiction` needs a
+ * server-side signal to compare the client hint against, and an IP database is a paid
+ * dependency this project does not have. Cloudflare (and Vercel) already report the
+ * country they resolved the connection from, for free, on every request — so the
+ * deployment target supplies the signal and no IP has to be geolocated by us at all.
+ *
+ * Returns `undefined` when there is no platform geo signal, which is different from `null`:
+ * `undefined` means "no server determination exists" (the client hint stands alone, the
+ * residual recorded as VULN-11r), while `null` means "the platform looked and could not
+ * place this request", which fails closed to the strictest posture.
+ *
+ * `XX`, `T1` and the empty string are Cloudflare's own "unknown / Tor" markers and are
+ * deliberately mapped to `null` rather than passed through as a country code.
+ */
+function platformCountry(headers: Headers): string | null | undefined {
+  const raw = headers.get('cf-ipcountry') ?? headers.get('x-vercel-ip-country');
+  if (raw === null) return undefined;
+  const code = raw.trim().toUpperCase();
+  if (!code || code === 'XX' || code === 'T1') return null;
+  return code;
+}
+
+/**
+ * Fallback IP→country lookup for deployments that are not behind an edge reporting country
+ * (a self-hosted Docker/Fly target, say). Deliberately injectable rather than bundled, so
+ * the choice of provider — and its own data-protection posture — is a deployment decision.
  */
 let geoLookup: ((ip: string) => string | null) | undefined;
 
@@ -88,11 +149,24 @@ export function configureGeoLookup(lookup: ((ip: string) => string | null) | und
   geoLookup = lookup;
 }
 
-app.get('/health', (c) => c.json({ ok: true, ledgerEntries: ledger.length }));
+app.get('/health', async (c) =>
+  c.json({ ok: true, store: storeKind, ledgerEntries: await store.ledgerLength() }),
+);
 
 app.post('/v1/events', async (c) => {
-  const workspaceId = workspaceFromRequest(c.req.header('authorization'));
+  const workspaceId = await workspaceFromRequest(c.req.header('authorization'));
   if (!workspaceId) return c.json({ error: 'unauthorized' }, 401);
+
+  // Keyed on the presented key's digest, not the workspace, so revoking a leaked key that
+  // is being hammered also drops its share of the budget.
+  const gate = limiter.check(
+    `ingest:${hashApiKey(c.req.header('authorization')!.slice(7).trim())}`,
+    INGEST_LIMIT,
+  );
+  if (!gate.allowed) {
+    c.header('retry-after', String(gate.retryAfter));
+    return c.json({ error: 'rate limit exceeded', retryAfter: gate.retryAfter }, 429);
+  }
 
   const body = await c.req.json<{ events: RawEvent[] }>().catch(() => null);
   if (!body?.events || !Array.isArray(body.events)) {
@@ -104,6 +178,8 @@ app.post('/v1/events', async (c) => {
   const results = { accepted: 0, rejected: 0, findings: [] as Array<{ key: string; rule: string }> };
 
   const ip = requestIp(c.req.raw.headers, undefined);
+  const country = platformCountry(c.req.raw.headers);
+  const geo = country === undefined ? undefined : { country };
 
   for (const raw of body.events) {
     // The workspace is taken from the API key, never from the payload — otherwise a
@@ -115,7 +191,12 @@ app.post('/v1/events', async (c) => {
       workspaceId,
       context: { ...raw.context, ip: ip ?? raw.context?.ip },
     };
-    const outcome = ingest(event, { identity, ledger, geoLookup });
+    // The subject's consent is loaded before the pipeline runs, so ingest itself stays a
+    // pure function. One indexed lookup per event; the anchor is stable per identifier, so
+    // a batch from one visitor hits the same row.
+    const anchor = deriveConsentAnchor(identity, workspaceId, raw.identifier);
+    const ledger = new SubjectConsentSnapshot(await store.consentForSubject(workspaceId, anchor));
+    const outcome = ingest(event, { identity, ledger, geo, geoLookup });
 
     if (!outcome.accepted) {
       results.rejected++;
@@ -127,9 +208,16 @@ app.post('/v1/events', async (c) => {
       ? outcome.event.permittedPurposes.filter((p) => p === 'product_analytics')
       : outcome.event.permittedPurposes;
 
-    store.putEvent({ ...outcome.event, permittedPurposes: permitted });
+    await store.putEvent({ ...outcome.event, permittedPurposes: permitted });
     results.accepted++;
     results.findings.push(...outcome.findings);
+  }
+
+  // Persisted so `check_pii_leaks` has something to read. Property names and rules only —
+  // the values were destroyed by the redactor before anything was written, and keeping them
+  // here to produce a richer report would recreate the leak this pipeline exists to stop.
+  if (results.findings.length > 0) {
+    await store.recordRedactionFindings(workspaceId, results.findings);
   }
 
   return c.json({
@@ -142,7 +230,7 @@ app.post('/v1/events', async (c) => {
 });
 
 app.post('/v1/consent', async (c) => {
-  const workspaceId = workspaceFromRequest(c.req.header('authorization'));
+  const workspaceId = await workspaceFromRequest(c.req.header('authorization'));
   if (!workspaceId) return c.json({ error: 'unauthorized' }, 401);
 
   const body = await c.req
@@ -165,24 +253,25 @@ app.post('/v1/consent', async (c) => {
   // expire a *withdrawal* back to a jurisdiction default that is `granted` in the US.
   const subjectKey = deriveConsentAnchor(identity, workspaceId, body.identifier);
 
-  for (const [purpose, granted] of Object.entries(body.purposes) as Array<[ConsentPurpose, boolean]>) {
-    ledger.append({
-      workspaceId,
-      subjectKey,
-      purpose,
-      state: granted ? 'granted' : 'denied',
-      source: 'explicit_ui',
-      recordedAt: at,
-      jurisdiction: body.jurisdiction || 'unknown',
-      noticeVersion: body.noticeVersion || 'unversioned',
-    });
-  }
+  const records: ConsentRecord[] = (
+    Object.entries(body.purposes) as Array<[ConsentPurpose, boolean]>
+  ).map(([purpose, granted]) => ({
+    workspaceId,
+    subjectKey,
+    purpose,
+    state: granted ? 'granted' : 'denied',
+    source: 'explicit_ui',
+    recordedAt: at,
+    jurisdiction: body.jurisdiction || 'unknown',
+    noticeVersion: body.noticeVersion || 'unversioned',
+  }));
+  await store.appendConsent(records);
 
-  return c.json({ recorded: true, ledgerHead: ledger.head() });
+  return c.json({ recorded: true, ledgerHead: await store.ledgerHead() });
 });
 
 app.post('/v1/erasure', async (c) => {
-  const workspaceId = workspaceFromRequest(c.req.header('authorization'));
+  const workspaceId = await workspaceFromRequest(c.req.header('authorization'));
   if (!workspaceId) return c.json({ error: 'unauthorized' }, 401);
 
   const body = await c.req.json<{ identifier: string; jurisdiction?: string }>().catch(() => null);
@@ -203,13 +292,20 @@ app.post('/v1/erasure', async (c) => {
   // is the whole bug this anchor exists to prevent.
   let deleted = 0;
   for (const key of keys) {
-    deleted += store.deleteSubject(workspaceId, key);
+    deleted += await store.deleteSubject(workspaceId, key);
   }
-  ledger.withdrawAll(
-    workspaceId,
-    deriveConsentAnchor(identity, workspaceId, body.identifier),
-    body.jurisdiction ?? 'unknown',
-    now,
+  const anchor = deriveConsentAnchor(identity, workspaceId, body.identifier);
+  await store.appendConsent(
+    ALL_PURPOSES.map((purpose) => ({
+      workspaceId,
+      subjectKey: anchor,
+      purpose,
+      state: 'withdrawn' as const,
+      source: 'explicit_ui' as const,
+      recordedAt: now,
+      jurisdiction: body.jurisdiction ?? 'unknown',
+      noticeVersion: 'withdrawal',
+    })),
   );
 
   // Already-published aggregates are not recalled: they are anonymous, contain no
@@ -223,20 +319,50 @@ app.post('/v1/erasure', async (c) => {
   });
 });
 
-app.get('/v1/insights', (c) => {
-  const workspaceId = workspaceFromRequest(c.req.header('authorization'));
+app.get('/v1/insights', async (c) => {
+  const workspaceId = await workspaceFromRequest(c.req.header('authorization'));
   if (!workspaceId) return c.json({ error: 'unauthorized' }, 401);
-  return c.json({ workspaceId, metrics: store.metricsFor(workspaceId) });
+  return c.json({ workspaceId, metrics: await store.metricsFor(workspaceId) });
 });
 
-app.get('/v1/benchmarks', (c) => {
-  const workspaceId = workspaceFromRequest(c.req.header('authorization'));
+/**
+ * What this workspace is leaking into event properties.
+ *
+ * Backs the `check_pii_leaks` MCP tool, which is the tool the whole acquisition story rests
+ * on: the developer learns their generated code is leaking personal data *from us*, before
+ * a regulator tells them. The tool called this path before the path existed, so it 404'd
+ * against a real server and only ever passed against a stub.
+ *
+ * Returns names and rules, never values.
+ */
+app.get('/v1/insights/redactions', async (c) => {
+  const workspaceId = await workspaceFromRequest(c.req.header('authorization'));
+  if (!workspaceId) return c.json({ error: 'unauthorized' }, 401);
+
+  const findings = await store.redactionFindings(workspaceId);
+  return c.json({
+    workspaceId,
+    leaks: findings.map((f) => ({
+      property: f.property,
+      rule: f.rule,
+      occurrences: f.occurrences,
+      lastSeen: f.lastSeen,
+    })),
+    note:
+      findings.length === 0
+        ? 'No redaction rule has fired for this workspace. That means nothing we scanned matched a PII pattern — not that the app is free of personal data.'
+        : 'These property names carried values matching a PII rule. The values were redacted before storage and are not recoverable here. Stop sending them.',
+  });
+});
+
+app.get('/v1/benchmarks', async (c) => {
+  const workspaceId = await workspaceFromRequest(c.req.header('authorization'));
   if (!workspaceId) return c.json({ error: 'unauthorized' }, 401);
 
   const metricName = c.req.query('metric');
   if (!metricName) return c.json({ error: 'metric query parameter is required' }, 400);
 
-  const profile = store.workspaceProfile(workspaceId);
+  const profile = await store.workspaceProfile(workspaceId);
   if (!profile) return c.json({ error: 'workspace not profiled yet' }, 404);
 
   const cohort: CohortKey = {
@@ -246,7 +372,7 @@ app.get('/v1/benchmarks', (c) => {
     period: c.req.query('period') ?? currentPeriod(),
   };
 
-  const observations = store.observationsForCohort(cohort, metricName);
+  const observations = await store.observationsForCohort(cohort, metricName);
   // Eligibility is two independent facts, and both must hold. The workspace-level flag
   // says the developer signed the co-op addendum; `consentedSubjectCount` says how many
   // of the observation's own subjects granted `coop_licensing` (resolved against the
@@ -254,12 +380,18 @@ app.get('/v1/benchmarks', (c) => {
   // developer's toggle license subjects who had explicitly withdrawn. The gate also
   // enforces the per-subject half itself, so this predicate could not reintroduce that
   // bug even if it regressed.
+  // Co-op eligibility is resolved up front rather than inside the gate predicate, because
+  // the predicate is synchronous by design and the workspace lookup is not.
+  const coopEnrolled = new Set<string>();
+  for (const id of new Set(observations.map((o) => o.workspaceId))) {
+    if (await store.hasCoopConsent(id)) coopEnrolled.add(id);
+  }
   const outcome = gateRelease(
     cohort,
     { name: metricName, lo: 0, hi: 1 },
     observations,
-    (o) => store.hasCoopConsent(o.workspaceId) && o.consentedSubjectCount > 0,
-    ledger.head(),
+    (o) => coopEnrolled.has(o.workspaceId) && o.consentedSubjectCount > 0,
+    await store.ledgerHead(),
     { budget },
   );
 
@@ -269,7 +401,7 @@ app.get('/v1/benchmarks', (c) => {
     return c.json({ available: false, reason: outcome.reason, explanation: outcome.explanation }, 200);
   }
 
-  const yourValue = store.metricValue(workspaceId, metricName);
+  const yourValue = await store.metricValue(workspaceId, metricName);
   if (yourValue === null) {
     return c.json({ available: true, release: outcome.release, yourValue: null });
   }
@@ -284,11 +416,11 @@ app.get('/v1/benchmarks', (c) => {
   });
 });
 
-app.get('/v1/provenance', (c) => {
-  const verification = ledger.verify();
+app.get('/v1/provenance', async (c) => {
+  const verification = await store.verifyLedger();
   return c.json({
-    ledgerHead: ledger.head(),
-    entries: ledger.length,
+    ledgerHead: await store.ledgerHead(),
+    entries: await store.ledgerLength(),
     chainValid: verification.ok,
     ...(verification.ok ? {} : { brokenAt: verification.brokenAt }),
   });
@@ -325,8 +457,14 @@ function currentPeriod(): string {
   return `${target.getUTCFullYear()}-W${String(week).padStart(2, '0')}`;
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
-  const port = Number(process.env.PORT ?? 8787);
-  serve({ fetch: app.fetch, port });
-  console.log(`percentile api listening on :${port}`);
-}
+/**
+ * No listener is started here, and `@hono/node-server` is deliberately not imported.
+ *
+ * A static import of it would pull Node's TCP server internals into the Cloudflare Workers
+ * bundle, which has no sockets — and an `import.meta.url` guard around the *call* does not
+ * help, because the import is hoisted and evaluated regardless of whether the branch runs.
+ * The two runtimes therefore get two entry points, both of which import this module:
+ *
+ *   src/api/node-entry.ts   Node — `npm start`, local dev, the test suite
+ *   src/worker.ts           Cloudflare Workers — `wrangler deploy`
+ */

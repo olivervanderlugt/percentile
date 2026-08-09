@@ -11,17 +11,21 @@
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
     "test": "node --import tsx --test test/**/*.test.ts",
-    "dev": "node --import tsx --watch src/api/server.ts",
-    "start": "node --import tsx src/api/server.ts",
-    "model": "node --import tsx scripts/model.ts"
+    "dev": "node --import tsx --watch src/api/node-entry.ts",
+    "start": "node --import tsx src/api/node-entry.ts",
+    "model": "node --import tsx scripts/model.ts",
+    "migrate": "node --import tsx scripts/migrate.ts",
+    "retention": "node --import tsx scripts/retention.ts"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",
     "tsx": "^4.19.2",
-    "typescript": "^5.7.2"
+    "typescript": "^5.7.2",
+    "wrangler": "^4.120.0"
   },
   "dependencies": {
-    "hono": "^4.6.14",
-    "@hono/node-server": "^1.13.7"
+    "@hono/node-server": "^1.13.7",
+    "@neondatabase/serverless": "^1.1.0",
+    "hono": "^4.6.14"
   }
 }

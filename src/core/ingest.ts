@@ -6,7 +6,7 @@
  * the pipeline throws, we drop the event; we never fall back to storing the raw form.
  */
 
-import { ConsentLedger } from './consent.ts';
+import type { ConsentResolver } from './consent.ts';
 import { deriveConsentAnchor, deriveSubjectKey, type IdentityConfig } from './identity.ts';
 import { resolveJurisdiction } from './jurisdiction.ts';
 import { ipToCountry, redactProperties } from './redaction.ts';
@@ -26,14 +26,30 @@ const KNOWN_BUILDERS: readonly BuilderTag[] = [
 
 export interface IngestDeps {
   identity: IdentityConfig;
-  ledger: ConsentLedger;
   /**
-   * Injected so ingest stays pure and testable without a geo database.
+   * Anything that can answer "which purposes may this subject's data be used for".
+   * `ConsentLedger` in the in-memory build; a `SubjectConsentSnapshot` loaded from
+   * Postgres in the durable one. Ingest never needs the chain itself.
+   */
+  ledger: ConsentResolver;
+  /**
+   * A country already resolved by the edge platform — Cloudflare's `CF-IPCountry`, or an
+   * equivalent header. Presence of this object is what makes a server determination exist;
+   * `country: null` means the platform had a geo signal and could not place this request,
+   * which resolves to `unknown` and therefore to the strictest posture.
    *
-   * This is also what makes the jurisdiction determination server-side (B4). Without it
+   * Preferred over `geoLookup` because it needs no IP database, costs nothing, and means
+   * the raw IP never has to be handled to decide jurisdiction.
+   */
+  geo?: { country: string | null };
+  /**
+   * IP-database lookup, for deployments not behind an edge that reports country.
+   *
+   * Injected so ingest stays pure and testable without a geo database. Either this or
+   * `geo` is what makes the jurisdiction determination server-side (B4). With neither,
    * there is no server determination and `raw.context.jurisdiction` stands alone — the
-   * pre-fix behaviour — so a deployment that omits it keeps the hole open. Recorded as the
-   * residual against F-12 in docs/11-privacy-audit.md.
+   * pre-fix behaviour — so a deployment that wires neither keeps the hole open. Recorded
+   * as the residual against F-12 in docs/11-privacy-audit.md.
    */
   geoLookup?: (ip: string) => string | null;
 }
@@ -76,11 +92,18 @@ export function ingest(raw: RawEvent, deps: IngestDeps): IngestOutcome {
   // benchmark_contribution both default to 'granted' with no consent record at all.
   // Where the two disagree the stricter posture wins, in both directions — a client may
   // volunteer a stricter jurisdiction than its IP suggests and keep it.
-  const country = deps.geoLookup ? ipToCountry(raw.context?.ip, deps.geoLookup) : null;
+  // An edge-reported country wins over an IP lookup: it is what the platform actually saw
+  // the connection come from, and it does not require handling the raw IP at all.
+  const geoAvailable = Boolean(deps.geo) || Boolean(deps.geoLookup);
+  const country = deps.geo
+    ? deps.geo.country
+    : deps.geoLookup
+      ? ipToCountry(raw.context?.ip, deps.geoLookup)
+      : null;
   const { jurisdiction } = resolveJurisdiction({
     clientHint: raw.context?.jurisdiction,
     serverCountry: country,
-    geoAvailable: Boolean(deps.geoLookup),
+    geoAvailable,
   });
 
   const permittedPurposes: ConsentPurpose[] = deps.ledger.permittedPurposes(

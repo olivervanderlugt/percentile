@@ -120,9 +120,10 @@ confirmation before pushing.
 ## Status
 
 Early. The privacy core, ingest pipeline, benchmark maths and settlement logic are
-implemented and tested. Storage is an in-memory stand-in with the interface ClickHouse
-would satisfy. Nothing here has been through external legal review — see the roadmap for
-where that sits.
+implemented and tested. Storage is one Postgres database behind a driver interface, with an
+in-memory driver used by the tests — see [architecture](docs/03-architecture.md) for what
+that trade costs against the ClickHouse shape. Nothing here has been through external legal
+review — see the roadmap for where that sits.
 
 ## License
 

@@ -952,6 +952,41 @@ unchanged: the budget is still an in-process `Map` that a deploy resets, and `pe
 reaches the gate from `?period=` with no check against the calendar — so the per-workspace
 cap, which is *per period*, still admits a made-up period label. See `VULN-3r`.
 
+### B4 — addendum, 9 August 2026: the fix now binds by default
+
+The B4 entry above records the resolution logic. What it does not record is that the logic
+needed a **server-side geo signal to exist at all**, and the only way to supply one was an IP
+database this project cannot buy under a zero-cost constraint. A deployment that wired none
+kept the original behaviour — the client hint standing alone — which is the bug B4 exists to
+close. That was `VULN-11r`, and it was left live.
+
+Cloudflare and Vercel already report the country they resolved the connection from, on every
+request, for free. `ingest()` now accepts that directly as `deps.geo`, preferred over the IP
+lookup when both are present: it is what the platform actually saw, and it means the raw IP
+never has to be geolocated by us at all. Cloudflare's `XX`/`T1` unknown/Tor markers map to
+"looked and could not place", which fails closed to the strictest posture rather than
+falling back to believing the client.
+
+`VULN-11r` stays live and stays passing — a deployment with neither signal is still
+unprotected. What changed is that it is now a deployment-layer risk for targets other than
+the one being shipped to, rather than the default posture. `DEPLOY.md` calls it out.
+
+Proven by `HOLDS-J5` and `HOLDS-J6` in `test/adversarial.test.ts`.
+
+### Two things neither B3 nor B4 covers, stated so they are not discovered later
+
+**The withdrawal path reads `localStorage`.** B3's guarantee is about the pre-consent state.
+Withdrawal still reads the stored id, because a withdrawal that cannot name its subject
+withdraws nothing. That is an access to terminal equipment under Art. 5(3), justified as
+strictly necessary to give effect to the user's own request. It happens only on the refusal
+path and only where a grant previously existed.
+
+**`US-CA` is unreachable from country-level geo.** The signal cannot distinguish California
+from the rest of the US, so that posture remains reachable only via the client hint. This is
+deliberate — `US-CA` is the stricter of the two US postures, so accepting the hint carries no
+downgrade risk — but it does mean a Californian who does not declare themselves gets the
+plain `US` posture. Closing it needs region-level geo, which is paid everywhere it is offered.
+
 ---
 
 ## What requires paid outside counsel

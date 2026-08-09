@@ -3,6 +3,20 @@
 Sequenced against one question: **how fast can we prove or disprove that cohorts reach
 k-anonymity?** Everything else is subordinate.
 
+> **Status note, 9 August 2026 — read this before the phases below.**
+>
+> The benchmark data network (product 2) has been cut from the MVP. Everything in Phases 2
+> and 3 below, and the co-op items in Phase 1, describe a product that is not currently being
+> built. The code for it — release gate, k-anonymity, differential privacy, revenue share —
+> remains in the repo, tested and dormant, but nothing writes cohort observations, so
+> `/v1/benchmarks` reads an empty set and always suppresses.
+>
+> This matters more than a scope cut usually would, because [strategy](01-strategy.md) names
+> the benchmark comparison as *the* wedge and explicitly rejects competing on the dashboard.
+> With product 2 cut, the shipped product is the thing that document says does not win.
+> Reconciling the two is a founder decision, not a documentation edit, so this note flags the
+> contradiction rather than quietly resolving it.
+
 ## Phase 0 — Foundations (weeks 1-6)
 
 Goal: an app can install and send data, and we can prove the privacy claims.
@@ -15,18 +29,27 @@ Goal: an app can install and send data, and we can prove the privacy claims.
 - [x] Browser SDK with auto-instrumentation and GPC handling
 - [x] MCP server
 - [x] Financial model with bear/base/bull
-- [ ] ClickHouse + Postgres behind the store interface
-- [ ] Auth, API keys, rate limiting
-- [ ] Hosted ingest edge
-- [ ] Minimal dashboard
+- [x] Storage behind the store interface — **one Postgres, not ClickHouse + Postgres.**
+      Deliberate: the split earns its keep at billions of rows and costs two extra systems
+      at MVP volume. The interface is unchanged, so the split stays a driver swap.
+      See [architecture](03-architecture.md) for what the trade costs.
+- [x] Auth, API keys, rate limiting — email/password, one key per workspace, revocable,
+      per-key and per-IP limits. No email verification and no password reset yet, so a
+      forgotten password is an unrecoverable account.
+- [ ] Hosted ingest edge — **config written, never run.** `wrangler.toml` and `DEPLOY.md`
+      target Cloudflare Workers free; no account exists and nothing is deployed.
+- [x] Minimal dashboard — four server-rendered pages, no build step, one stylesheet.
 
-**Exit:** 10 friendly apps sending real events.
+**Exit:** 10 friendly apps sending real events. **Not met** — nothing is deployed, so no app
+can send anything yet. Deploying is the only remaining step before this exit is testable.
 
 ## Phase 1 — Density in one cohort (weeks 7-16)
 
 Goal: one cohort clears k=10, and someone pays for what it produces.
 
-- [ ] Free PII leak scanner, public, no signup — the acquisition wedge
+- [x] Free PII leak scanner, public, no signup — the acquisition wedge. Built and served at
+      `/scan`, reusing the ingest redaction rules. Honest about what an outside scan cannot
+      see, which is most of the surface.
 - [ ] Cohort assignment and scheduled rollups
 - [ ] Suppression messaging: *"unlocks when 3 more apps like yours contribute"*
 - [ ] Co-op enrolment flow and addendum
