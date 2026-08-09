@@ -25,6 +25,7 @@ import { compare } from '../core/aggregate/benchmarks.ts';
 import { createStore } from './store-factory.ts';
 import { hashApiKey } from './api-key.ts';
 import { registerAuthRoutes, type AuthDeps } from './auth-routes.ts';
+import { registerDashboardRoutes } from './dashboard-routes.ts';
 import { INGEST_LIMIT, RateLimiter } from './rate-limit.ts';
 import type { CohortKey, ConsentPurpose, ConsentRecord, RawEvent } from '../core/types.ts';
 
@@ -65,6 +66,14 @@ const authDeps: AuthDeps = {
   secureCookies: SECURE_COOKIES,
 };
 registerAuthRoutes(app, authDeps);
+
+// The four pages plus the public scanner. Registered after the auth endpoints so the form
+// targets exist, and kept in their own module so this file stays a readable list of the API.
+registerDashboardRoutes(app, {
+  ...authDeps,
+  limiter,
+  endpoint: process.env.PERCENTILE_PUBLIC_URL ?? 'https://percentile.example.workers.dev',
+});
 
 /**
  * Resolve the workspace from the presented API key.

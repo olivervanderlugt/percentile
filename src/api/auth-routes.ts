@@ -214,6 +214,15 @@ export function registerAuthRoutes(app: Hono, deps: AuthDeps): void {
     const user = await currentUser(c, deps);
     if (!user) return fail(c, 401, 'Not signed in.');
 
+    // The settings page asks the user to type DELETE. That was a browser-side constraint
+    // only, which makes it a mis-click guard and not much else — a form posted from
+    // anywhere, or with validation bypassed, still wiped the workspace. Enforcing it here
+    // is what makes the confirmation mean something.
+    const body = await readBody(c);
+    if (body.confirm !== 'DELETE') {
+      return fail(c, 400, 'Type DELETE to confirm. Nothing was deleted.');
+    }
+
     const removed = await store.purgeWorkspace(user.workspaceId);
     c.header('set-cookie', clearedSessionCookie({ secure: secureCookies }));
     return wantsJson(c) ? c.json({ ok: true, eventsDeleted: removed }) : c.redirect('/', 303);
