@@ -35,7 +35,14 @@ import type {
   ConsentState,
   WorkspaceObservation,
 } from '../core/types.ts';
-import type { ApiKeyRecord, DailyCount, Store, UserRecord, WorkspaceProfile } from './store.ts';
+import type {
+  ApiKeyRecord,
+  DailyCount,
+  RedactionFinding,
+  Store,
+  UserRecord,
+  WorkspaceProfile,
+} from './store.ts';
 
 /**
  * Advisory lock id for consent appends. Arbitrary but fixed — every appender must ask for
@@ -341,6 +348,50 @@ export class PostgresStore implements Store {
       RETURNING event_id
     `) as Array<{ event_id: string }>;
     return rows.length;
+  }
+
+  /* --- redaction findings -------------------------------------------------- */
+
+  async recordRedactionFindings(
+    workspaceId: string,
+    findings: Array<{ key: string; rule: string }>,
+  ): Promise<void> {
+    if (findings.length === 0) return;
+
+    // Collapse in memory first: one batch commonly trips the same property many times, and
+    // this turns 500 upserts into one per distinct (property, rule).
+    const counts = new Map<string, { property: string; rule: string; n: number }>();
+    for (const f of findings) {
+      const id = `${f.key}\u0000${f.rule}`;
+      const hit = counts.get(id);
+      if (hit) hit.n++;
+      else counts.set(id, { property: f.key, rule: f.rule, n: 1 });
+    }
+
+    for (const c of counts.values()) {
+      await this.#sql`
+        INSERT INTO redaction_findings (workspace_id, property, rule, occurrences)
+        VALUES (${workspaceId}, ${c.property}, ${c.rule}, ${c.n})
+        ON CONFLICT (workspace_id, property, rule) DO UPDATE SET
+          occurrences = redaction_findings.occurrences + EXCLUDED.occurrences,
+          last_seen = now()
+      `;
+    }
+  }
+
+  async redactionFindings(workspaceId: string): Promise<RedactionFinding[]> {
+    const rows = (await this.#sql`
+      SELECT property, rule, occurrences, last_seen
+      FROM redaction_findings
+      WHERE workspace_id = ${workspaceId}
+      ORDER BY occurrences DESC, property
+    `) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      property: r.property as string,
+      rule: r.rule as string,
+      occurrences: Number(r.occurrences),
+      lastSeen: iso(r.last_seen),
+    }));
   }
 
   /* --- co-op plane (dormant) ---------------------------------------------- */

@@ -65,6 +65,18 @@ export interface ApiKeyRecord {
   revokedAt: string | null;
 }
 
+/**
+ * A property whose value tripped a redaction rule. Note what is absent: the value itself.
+ * Redaction destroys it before persistence, and storing it here to make a prettier report
+ * would recreate the breach the redactor exists to prevent.
+ */
+export interface RedactionFinding {
+  property: string;
+  rule: string;
+  occurrences: number;
+  lastSeen: string;
+}
+
 /** Counts for the dashboard, bucketed by day so a 7- and 30-day window are both cheap. */
 export interface DailyCount {
   day: string;
@@ -116,6 +128,15 @@ export interface Store {
   /** Drop events older than the retention window. Returns rows removed. */
   enforceRetention(retentionDays: number): Promise<number>;
 
+  /* --- redaction findings -------------------------------------------------- */
+  /** Record that these property/rule pairs tripped the redactor. Names only, never values. */
+  recordRedactionFindings(
+    workspaceId: string,
+    findings: Array<{ key: string; rule: string }>,
+  ): Promise<void>;
+  /** What this workspace is leaking, for `check_pii_leaks` and the settings page. */
+  redactionFindings(workspaceId: string): Promise<RedactionFinding[]>;
+
   /* --- co-op plane (dormant, kept working) -------------------------------- */
   putObservation(o: WorkspaceObservation): Promise<void>;
   observationsForCohort(cohort: CohortKey, metric: string): Promise<WorkspaceObservation[]>;
@@ -135,6 +156,7 @@ export class MemoryStore implements Store {
   #keys = new Map<string, ApiKeyRecord>();
   #consent: LedgerEntry[] = [];
   #consentCurrent = new Map<string, LedgerEntry>();
+  #redactions = new Map<string, Map<string, RedactionFinding>>();
 
   async upsertProfile(profile: WorkspaceProfile): Promise<void> {
     this.#profiles.set(profile.workspaceId, profile);
@@ -290,6 +312,7 @@ export class MemoryStore implements Store {
   async purgeWorkspace(workspaceId: string): Promise<number> {
     const removed = this.#events.get(workspaceId)?.length ?? 0;
     this.#events.delete(workspaceId);
+    this.#redactions.delete(workspaceId);
     this.#profiles.delete(workspaceId);
     for (const [id, key] of this.#keys) if (key.workspaceId === workspaceId) this.#keys.delete(id);
     return removed;
@@ -304,6 +327,31 @@ export class MemoryStore implements Store {
       this.#events.set(workspaceId, kept);
     }
     return removed;
+  }
+
+  async recordRedactionFindings(
+    workspaceId: string,
+    findings: Array<{ key: string; rule: string }>,
+  ): Promise<void> {
+    const bucket = this.#redactions.get(workspaceId) ?? new Map<string, RedactionFinding>();
+    const now = new Date().toISOString();
+    for (const f of findings) {
+      const id = `${f.key}\u0000${f.rule}`;
+      const existing = bucket.get(id);
+      if (existing) {
+        existing.occurrences++;
+        existing.lastSeen = now;
+      } else {
+        bucket.set(id, { property: f.key, rule: f.rule, occurrences: 1, lastSeen: now });
+      }
+    }
+    this.#redactions.set(workspaceId, bucket);
+  }
+
+  async redactionFindings(workspaceId: string): Promise<RedactionFinding[]> {
+    return [...(this.#redactions.get(workspaceId)?.values() ?? [])].sort(
+      (a, b) => b.occurrences - a.occurrences,
+    );
   }
 
   async putObservation(o: WorkspaceObservation): Promise<void> {

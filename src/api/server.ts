@@ -204,6 +204,13 @@ app.post('/v1/events', async (c) => {
     results.findings.push(...outcome.findings);
   }
 
+  // Persisted so `check_pii_leaks` has something to read. Property names and rules only —
+  // the values were destroyed by the redactor before anything was written, and keeping them
+  // here to produce a richer report would recreate the leak this pipeline exists to stop.
+  if (results.findings.length > 0) {
+    await store.recordRedactionFindings(workspaceId, results.findings);
+  }
+
   return c.json({
     accepted: results.accepted,
     rejected: results.rejected,
@@ -307,6 +314,36 @@ app.get('/v1/insights', async (c) => {
   const workspaceId = await workspaceFromRequest(c.req.header('authorization'));
   if (!workspaceId) return c.json({ error: 'unauthorized' }, 401);
   return c.json({ workspaceId, metrics: await store.metricsFor(workspaceId) });
+});
+
+/**
+ * What this workspace is leaking into event properties.
+ *
+ * Backs the `check_pii_leaks` MCP tool, which is the tool the whole acquisition story rests
+ * on: the developer learns their generated code is leaking personal data *from us*, before
+ * a regulator tells them. The tool called this path before the path existed, so it 404'd
+ * against a real server and only ever passed against a stub.
+ *
+ * Returns names and rules, never values.
+ */
+app.get('/v1/insights/redactions', async (c) => {
+  const workspaceId = await workspaceFromRequest(c.req.header('authorization'));
+  if (!workspaceId) return c.json({ error: 'unauthorized' }, 401);
+
+  const findings = await store.redactionFindings(workspaceId);
+  return c.json({
+    workspaceId,
+    leaks: findings.map((f) => ({
+      property: f.property,
+      rule: f.rule,
+      occurrences: f.occurrences,
+      lastSeen: f.lastSeen,
+    })),
+    note:
+      findings.length === 0
+        ? 'No redaction rule has fired for this workspace. That means nothing we scanned matched a PII pattern — not that the app is free of personal data.'
+        : 'These property names carried values matching a PII rule. The values were redacted before storage and are not recoverable here. Stop sending them.',
+  });
 });
 
 app.get('/v1/benchmarks', async (c) => {

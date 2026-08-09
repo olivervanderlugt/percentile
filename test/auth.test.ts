@@ -103,6 +103,59 @@ describe('signup and login', () => {
     assert.equal(body.metrics.signup_completed, 1, 'the event the stranger sent is counted');
   });
 
+  test('a leaked property surfaces on /v1/insights/redactions against the real server', async () => {
+    // The `check_pii_leaks` MCP tool reads this path. It was calling an endpoint that did
+    // not exist, so it 404'd against a real server and passed only against a stub — which
+    // is exactly the failure a stubbed test cannot catch. This one uses the real app.
+    const { apiKey } = await signup();
+
+    const send = await app.fetch(
+      new Request('http://x/v1/events', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${apiKey}`,
+          'cf-ipcountry': 'US',
+        },
+        body: JSON.stringify({
+          events: [
+            {
+              eventId: 'e_leak',
+              name: 'signup_completed',
+              occurredAt: new Date().toISOString(),
+              identifier: 'visitor-leak',
+              properties: { user_email: 'alice@example.com', plan: 'pro' },
+              context: { jurisdiction: 'US', builder: 'lovable' },
+            },
+          ],
+        }),
+      }),
+    );
+    assert.equal(send.status, 200);
+
+    const res = await app.fetch(
+      new Request('http://x/v1/insights/redactions', {
+        headers: { authorization: `Bearer ${apiKey}` },
+      }),
+    );
+    assert.equal(res.status, 200);
+
+    const body = (await res.json()) as {
+      leaks: Array<{ property: string; rule: string; occurrences: number }>;
+      note: string;
+    };
+    const leak = body.leaks.find((l) => l.property === 'user_email');
+    assert.ok(leak, 'the property that carried an email is reported');
+    assert.equal(leak.occurrences, 1);
+    assert.ok(!JSON.stringify(body).includes('alice@example.com'), 'the VALUE never comes back');
+    assert.ok(!body.leaks.some((l) => l.property === 'plan'), 'a clean property is not reported');
+  });
+
+  test('redactions requires a key', async () => {
+    const res = await app.fetch(new Request('http://x/v1/insights/redactions'));
+    assert.equal(res.status, 401);
+  });
+
   test('rejects a bad email and a short password', async () => {
     const bad = await app.fetch(
       new Request('http://x/auth/signup', json({ email: 'nope', password: 'correct-horse-battery' })),
