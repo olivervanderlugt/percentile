@@ -1,121 +1,58 @@
-# Handoff — mvp/launchable
+# Status — mvp/launchable
 
-Stopped 8 Aug 2026, mid-brief, at a clean point. Phases 1–3 are done, committed and green.
-Phases 4–6 are not started. Nothing is half-built.
+All six phases of the MVP brief are complete, committed and green. **338 tests passing,
+typecheck clean.** Open as PR #3 against `main`. Not merged.
 
-## Where the work is
+## What is built and reachable
 
-**`/Users/oliverlugt/Claude/Projects/percentile-launchable`**, branch `mvp/launchable`.
+| | |
+|---|---|
+| **Ingest** | `POST /v1/events` — redact → pseudonymise → consent → persist, idempotent on `eventId` |
+| **Consent** | `POST /v1/consent`, `POST /v1/erasure`, `GET /v1/provenance` — hash-chained ledger in Postgres |
+| **Metrics** | `GET /v1/insights`, `GET /v1/insights/redactions` |
+| **Auth** | signup, login, logout, key regenerate, key revoke, workspace delete |
+| **Pages** | `/signup`, `/login`, `/metrics`, `/settings`, plus public `/scan` |
+| **MCP** | four tools, verified running over stdio |
+| **Storage** | one Neon Postgres behind the `Store` interface; `MemoryStore` for tests |
 
-This is *not* the clone at `Projects/percentile`. Three other Claude sessions were running
-this same brief concurrently and writing to `Projects/percentile`, `Projects/percentile-mvp`
-and `Projects/percentile-consent`; one of them committed to the shared tree while this
-session's tests were running. This clone was made to get out of the way. Before resuming,
-check whether those other branches contain work worth keeping — and ideally run only one
-session against a given clone.
+## What is deliberately not built
 
-`/workspace/percentile` from the brief is not usable: macOS mounts the root volume
-read-only, so `/workspace` cannot be created.
+- **The benchmark network (product 2) is cut.** Its code — release gate, k-anonymity,
+  differential privacy, revenue share — stays in the repo, tested and dormant. Nothing
+  writes cohort observations, so `/v1/benchmarks` reads an empty set and always suppresses.
+  `get_benchmark` says so honestly rather than returning zeros.
+- **ClickHouse and Kafka.** One Postgres instead. See `docs/03-architecture.md` for the
+  three things that trade costs.
+- **Email verification and password reset.** A forgotten password is currently an
+  unrecoverable account. First thing to build next.
 
-## State
+## Not verified by the session that built it
 
-```
-9079e76  Add signup, login, API keys and rate limiting          (phase 3)
-4b26854  Replace the in-memory store with one Postgres database (phase 2)
-83fd133  Bind the jurisdiction fix to a geo signal              (phase 1)
-98a2e74  Resolve jurisdiction from the request IP               (phase 1b, inherited)
-ce43e26  Make the SDK opt-in                                    (phase 1a, inherited)
-```
+- **Nothing is deployed.** `wrangler.toml` and `DEPLOY.md` are written; no account exists,
+  no secret is set, nothing has been run. Phase 0's exit criterion — 10 apps sending real
+  events — cannot be met until it is.
+- **The Postgres integration test has never been run.** It is skipped without
+  `DATABASE_URL`, and running it needs a real Neon database. The durability claim is
+  written and untested by me.
+- **The `.ts`-import behaviour under wrangler's bundler** is inferred from esbuild's
+  documented resolver, not from a Cloudflare page. If `wrangler deploy` complains about
+  import resolution, that is the reason.
 
-`npm test` → **234 pass, 0 fail**. `npm run typecheck` → clean. Green at every commit.
+## The contradiction worth resolving
 
-The two inherited commits came from another session's `fix/consent-and-jurisdiction` branch
-and were reviewed, not taken on trust.
+`docs/01-strategy.md` names the benchmark comparison as *the* wedge and explicitly rejects
+competing on the dashboard: *"A better dashboard. We will ship a competent one. We will not
+win on it."* With product 2 cut, the shipped product is the thing that document says does
+not win. `docs/07-roadmap.md` now carries a status note flagging this. Reconciling it is a
+founder decision, not a documentation edit.
 
-## Done
+## Working notes for the next session
 
-**Phase 1 — consent bugs.** SDK is opt-in: nothing written to or read from `localStorage`,
-no identifier, no request, until consent is `granted`; events queue in memory and flush on
-grant. Jurisdiction is resolved server-side, stricter-of-both-wins, client value advisory.
-Closed the residual the inherited work left: the fix needed a geo database this project
-cannot buy, so it now reads the edge platform's own country header (`CF-IPCountry`), which
-is free and present on every request. `VULN-11r` deliberately still passes — a deployment
-wiring neither signal is still exposed. Dated notes for B3 and B4 in `docs/10`.
-
-**Phase 2 — storage.** One Postgres database via Neon's HTTP driver, behind an unchanged
-`Store` interface with `MemoryStore` and `PostgresStore` both implementing it. Plain `.sql`
-migrations in `migrations/`, applied by `scripts/migrate.ts`. Retention is a scheduled query
-(`npm run retention`) because Postgres has no TTL. `ingest()` stays synchronous and pure —
-it takes a `SubjectConsentSnapshot`, so the async boundary sits at the edge.
-
-**Phase 3 — auth.** Signup, login, logout, key regeneration, key revocation, workspace
-delete. scrypt passwords, SHA-256 key digests, stateless signed httpOnly cookies, per-key
-and per-IP rate limits. Two real bugs found and fixed while testing: `promisify(scrypt)`
-silently dropped the cost parameters, and a hash with an empty digest verified against any
-password.
-
-## Not done
-
-Phases 4 (deploy config), 5 (dashboard + MCP), 6 (public PII scanner). No PR opened.
-
-## The decision waiting for Ollie
-
-**`node:crypto` `scrypt` is not implemented on Cloudflare Workers** under `nodejs_compat`.
-`src/api/password.ts` calls it on every signup and login, so on Workers every auth request
-would fail at call time. `src/api/server.ts` also imports `@hono/node-server` statically,
-which pulls Node TCP internals into the bundle — that one is trivial to fix.
-
-Everything else audits clean for Workers, including the Neon HTTP driver and the rest of the
-`node:crypto` usage (`createHash`, `createHmac`, `hkdfSync`, `randomBytes`, `timingSafeEqual`).
-
-Three ways forward, and this is a product call rather than a technical one:
-
-1. **Swap the password hash** to something Workers supports — `pbkdf2` is in `nodejs_compat`,
-   or a WASM Argon2id. Keeps the free, no-card Cloudflare target. Costs a change to auth
-   code that is currently tested and working, and `pbkdf2` is a weaker choice than scrypt
-   against GPU attack at equivalent cost settings.
-2. **Fall back to Dockerfile + Fly.io**, running the existing Node entry point unchanged
-   with real scrypt. Zero code change — but the research flagged that Fly.io has at points
-   required a card even for free allowances, which would violate the zero-cost constraint.
-   Verify before committing.
-3. **Split**: static/ingest on Workers, auth on a Node host. More moving parts than an MVP
-   should have.
-
-Recommendation: option 1, but it is Ollie's call because it trades a cryptographic choice
-against a hosting constraint.
-
-## Free-tier facts
-
-`docs/12-deploy-research.md` — sourced, with confidence markers. The load-bearing one:
-**neither Cloudflare nor Neon offers a dollar-denominated hard cap.** Both *fail closed* on
-free-tier limits (Cloudflare returns error 1027; Neon suspends compute or blocks writes),
-and that protection is a property of staying on the free plan. The only real spend guard is
-never adding a payment method. Cloudflare's "budget alerts" are email-only and do not stop
-anything — they must not be described as a cap.
-
-Anything marked `unverified` in that document — including "no credit card required for
-Cloudflare Workers", which could not be confirmed on Cloudflare's own developer docs — needs
-checking before it goes into `DEPLOY.md` as fact.
-
-## Next steps
-
-1. Decide the Workers-vs-Fly question above.
-2. Phase 4: `wrangler.toml`, `.env.example`, `DEPLOY.md`, spend-guard section. Facts are
-   already gathered in `docs/12`. **Write only — do not deploy, create accounts or set
-   secrets.**
-3. Phase 5: four server-rendered pages, no build step, one stylesheet. Verify the MCP
-   server's four tools; `get_benchmark` must say honestly that the co-op is cut rather than
-   return zeros.
-4. Phase 6: public PII scanner, only if 1–5 are green.
-5. One PR from `mvp/launchable`. Do not merge.
-
-## Constraints that still bind
-
-Zero cost, no card, no paid dependency. Do not deploy, create accounts, or touch secrets.
-Never commit to `main`, never force-push. `npm test` and `npm run typecheck` green at every
-phase. `test/adversarial.test.ts`: `VULN-*` tests pass *because an attack works* — read the
-header before touching it, and never make one pass by weakening it.
-
-Note `CLAUDE.md` says "Work directly on `main`. This repo has no PR requirement", which
-contradicts the brief. The brief was followed. That line is worth correcting so the next
-session does not inherit the conflict.
+- **Check for other sessions before writing.** Four ran against this project on 8 Aug 2026;
+  one committed to a shared clone mid-test-run, and a `git checkout` in a shared checkout
+  deleted a branch. `git reflog --date=iso` and `ps aux | grep claude` will tell you.
+- `/workspace` cannot be created on this Mac — the root volume is read-only. This clone is
+  at `~/Claude/Projects/percentile-launchable`.
+- `CLAUDE.md` still says *"Work directly on `main`. This repo has no PR requirement"*, which
+  contradicts how this branch was built. Worth correcting.
+- Backup of the pre-merge state: `~/percentile-premerge.bundle`.
