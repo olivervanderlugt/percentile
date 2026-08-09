@@ -14,7 +14,6 @@
  *   GET  /v1/provenance    verify the consent ledger and fetch its head commitment
  */
 
-import { serve } from '@hono/node-server';
 import { Hono } from 'hono';
 
 import { SubjectConsentSnapshot } from '../core/consent.ts';
@@ -412,8 +411,14 @@ function currentPeriod(): string {
   return `${target.getUTCFullYear()}-W${String(week).padStart(2, '0')}`;
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
-  const port = Number(process.env.PORT ?? 8787);
-  serve({ fetch: app.fetch, port });
-  console.log(`percentile api listening on :${port}`);
-}
+/**
+ * No listener is started here, and `@hono/node-server` is deliberately not imported.
+ *
+ * A static import of it would pull Node's TCP server internals into the Cloudflare Workers
+ * bundle, which has no sockets — and an `import.meta.url` guard around the *call* does not
+ * help, because the import is hoisted and evaluated regardless of whether the branch runs.
+ * The two runtimes therefore get two entry points, both of which import this module:
+ *
+ *   src/api/node-entry.ts   Node — `npm start`, local dev, the test suite
+ *   src/worker.ts           Cloudflare Workers — `wrangler deploy`
+ */

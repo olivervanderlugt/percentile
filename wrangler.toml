@@ -1,0 +1,54 @@
+# Cloudflare Workers configuration.
+#
+# NO SECRETS IN THIS FILE. It is committed. `PERCENTILE_ROOT_SECRET` and `DATABASE_URL` are
+# set with `wrangler secret put`, which stores them encrypted and never writes them here —
+# see DEPLOY.md step 5. Cloudflare's own guidance is explicit: "Do not use vars to store
+# sensitive information in your Worker's Wrangler configuration file."
+#
+# TOML rather than the newer wrangler.jsonc purely for readability — comments like this one
+# are the point. Both formats are supported; jsonc is Cloudflare's forward-looking
+# recommendation and some newer features are JSON-only, so switching later is reasonable.
+
+name = "percentile"
+main = "src/worker.ts"
+
+# Must be 2024-09-23 or later for `nodejs_compat` to activate its v2 behaviour, which is
+# what supplies node:crypto. Set to a recent date to pick up current runtime defaults.
+compatibility_date = "2026-08-01"
+
+# The one flag that matters here. It brings in node:crypto, which the whole privacy core
+# depends on: HMAC pseudonymisation, the SHA-256 consent chain, scrypt password hashing and
+# HKDF session keys. Cloudflare documents node:crypto as fully supported under this flag
+# with three exceptions (DSA/DH key generation, ed448/x448 curves, FIPS mode toggling) —
+# none of which this codebase touches.
+#
+# Unlike most compatibility flags this one is never expected to become the default, so it
+# must stay listed explicitly.
+compatibility_flags = ["nodejs_compat"]
+
+# Retention sweep. Postgres has no TTL, so events expire only because something deletes
+# them — here, the `scheduled` handler in src/worker.ts. 03:00 UTC daily.
+#
+# If this stops firing the failure is silent and in the direction of over-retention, which
+# shows up in an audit rather than in a support ticket. DEPLOY.md step 8 says how to check
+# it actually ran.
+[triggers]
+crons = ["0 3 * * *"]
+
+[observability]
+enabled = true
+# Sample rather than log every request. Logs are one of the metered dimensions, and the
+# point of this deployment is that it cannot generate a bill.
+head_sampling_rate = 0.1
+
+# Per-invocation CPU ceiling. This is NOT a spend guard — it bounds one request, not the
+# account — but it does turn a runaway loop into a killed request instead of a hot isolate.
+# The free plan's own limit is 10ms of CPU per invocation; this sits under Cloudflare's
+# paid-plan ceiling and is harmless on free.
+[limits]
+cpu_ms = 50
+
+# Non-secret configuration. Anything here is public the moment this file is.
+[vars]
+PERCENTILE_RETENTION_DAYS = "400"
+PERCENTILE_STORE = "postgres"
