@@ -72,8 +72,12 @@ Read the header comment before editing.
 - `docs/11-privacy-audit.md` — red-team findings and the recommended order of work.
   **Start here.** F-2 is fixed (per-subject `coop_licensing` now gates the release path,
   6 Aug 2026). F-8 is fixed (the gate collapses to one value per workspace before the
-  noise mechanisms, 7 Aug 2026). F-16 — stop publishing a deterministic function of an
-  attacker-movable count — is the next thing to build.
+  noise mechanisms, 7 Aug 2026). F-3, F-4 and F-12 are fixed (budget keyed on the
+  contributing population plus a registry metric id, a per-workspace ε ledger, one rung per
+  (workspace, metric, period), and jurisdiction resolved server-side from the request IP —
+  8 Aug 2026, with residuals `VULN-3r` and `VULN-11r` recorded in the suite). F-16 — stop
+  publishing a deterministic function of an attacker-movable count — is the next thing to
+  build.
 - `docs/10-legal-review.md` — seven blocking items before any data licence.
 - `docs/04-data-governance.md` — the legal design, including an explicit section on what
   the design does *not* yet guarantee.

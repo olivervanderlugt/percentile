@@ -58,6 +58,36 @@ function optedOutBySignal(headers: Headers): boolean {
   return headers.get('sec-gpc') === '1' || headers.get('dnt') === '1';
 }
 
+/**
+ * The IP the request actually arrived from, for jurisdiction resolution (B4).
+ *
+ * Taken from the proxy headers rather than from the event payload: `raw.context.ip` is
+ * client-supplied and so is exactly as forgeable as the `jurisdiction` string this
+ * replaces. The first hop of `x-forwarded-for` is the client as seen by our edge.
+ *
+ * A payload-supplied IP is still honoured when no proxy header is present, because that
+ * is the only thing available to a direct-to-origin deployment — but the header wins.
+ */
+function requestIp(headers: Headers, fallback: string | undefined): string | undefined {
+  const forwarded = headers.get('x-forwarded-for')?.split(',')[0]?.trim();
+  return forwarded || headers.get('x-real-ip')?.trim() || fallback;
+}
+
+/**
+ * Geo lookup used to resolve jurisdiction from the request IP.
+ *
+ * There is no geo database in this repository, so the default is "not configured" and
+ * jurisdiction falls back to the client hint alone — i.e. F-12 stays open until a
+ * deployment calls `configureGeoLookup`. Wiring a real MaxMind-style lookup here is the
+ * remaining half of B4; it is deliberately injectable rather than bundled so the choice of
+ * provider (and its own data-protection posture) is a deployment decision.
+ */
+let geoLookup: ((ip: string) => string | null) | undefined;
+
+export function configureGeoLookup(lookup: ((ip: string) => string | null) | undefined): void {
+  geoLookup = lookup;
+}
+
 app.get('/health', (c) => c.json({ ok: true, ledgerEntries: ledger.length }));
 
 app.post('/v1/events', async (c) => {
@@ -73,11 +103,19 @@ app.post('/v1/events', async (c) => {
   const signalOptOut = optedOutBySignal(c.req.raw.headers);
   const results = { accepted: 0, rejected: 0, findings: [] as Array<{ key: string; rule: string }> };
 
+  const ip = requestIp(c.req.raw.headers, undefined);
+
   for (const raw of body.events) {
     // The workspace is taken from the API key, never from the payload — otherwise a
-    // leaked client key could write into somebody else's dataset.
-    const event = { ...raw, workspaceId };
-    const outcome = ingest(event, { identity, ledger });
+    // leaked client key could write into somebody else's dataset. The IP is taken from
+    // the connection for the same reason: it decides the jurisdiction, so a payload-
+    // supplied one would be as forgeable as the jurisdiction string itself (B4).
+    const event = {
+      ...raw,
+      workspaceId,
+      context: { ...raw.context, ip: ip ?? raw.context?.ip },
+    };
+    const outcome = ingest(event, { identity, ledger, geoLookup });
 
     if (!outcome.accepted) {
       results.rejected++;

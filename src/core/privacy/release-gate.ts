@@ -11,8 +11,10 @@
  *
  * Gate order matters and is fail-closed at each step:
  *   1. consent filter      — drop observations lacking co-op consent
+ *   1b. metric registry    — resolve the metric and its domain from a fixed table
  *   2. k-anonymity         — contributors, subjects, dominance
- *   3. privacy budget      — refuse if this cohort's epsilon is exhausted
+ *   3. privacy budget      — one rung per (workspace, metric, period); a budget keyed on
+ *                            the contributing population; and every contributor charged
  *   4. noise injection     — collapse to one value per workspace, then exponential
  *                            mechanism for quantiles, Laplace for the mean
  *   5. provenance stamp    — bind the release to a consent-ledger head
@@ -27,6 +29,7 @@ import {
   laplaceNoise,
   PrivacyBudget,
   clamp,
+  type ReleaseSpendRefusal,
 } from './differential-privacy.ts';
 
 export interface MetricSpec {
@@ -34,6 +37,65 @@ export interface MetricSpec {
   /** Public domain bounds. Must come from the metric's definition, never from the data. */
   lo: number;
   hi: number;
+}
+
+/** A metric as the registry defines it. `id` is what the budget is keyed on. */
+export interface RegisteredMetric {
+  /** Stable identifier. Never derived from the caller's string. */
+  id: string;
+  name: string;
+  lo: number;
+  hi: number;
+}
+
+/**
+ * The fixed metric registry (F-3).
+ *
+ * `metric.name` used to reach the budget key as a free string, so appending a space to it
+ * minted a fresh 1.0 of epsilon for the identical statistic over the identical population
+ * — measured at 50 of 50 releases against a budget permitting 10. A metric is now
+ * resolved to a registry entry and the budget is keyed on that entry's `id`, so the only
+ * way to obtain a second budget line is to be a genuinely different metric.
+ *
+ * The registry is also the authority on the domain bounds. `lo`/`hi` are the mechanisms'
+ * clamp and the mean's sensitivity, so a caller-chosen domain is its own lever — a gate
+ * that accepted `hi: 100` for a rate would inflate the Laplace scale by a hundredfold.
+ */
+export const METRIC_REGISTRY: readonly RegisteredMetric[] = [
+  { id: 'm1_activation_rate', name: 'activation_rate', lo: 0, hi: 1 },
+  { id: 'm2_d7_retention', name: 'd7_retention', lo: 0, hi: 1 },
+  { id: 'm3_d30_retention', name: 'd30_retention', lo: 0, hi: 1 },
+  { id: 'm4_monthly_churn', name: 'monthly_churn', lo: 0, hi: 1 },
+  { id: 'm5_power_user_rate', name: 'power_user_rate', lo: 0, hi: 1 },
+  { id: 'm6_paid_conversion_rate', name: 'paid_conversion_rate', lo: 0, hi: 1 },
+];
+
+/**
+ * Fold the cosmetic variations a caller can produce without changing the metric:
+ * surrounding and repeated whitespace, case, and `-`/space used where `_` belongs.
+ * Anything that survives normalisation and is not in the registry is a different metric
+ * and is refused rather than given a budget of its own.
+ */
+function normaliseMetricName(name: string): string {
+  return name.trim().toLowerCase().replace(/[\s-]+/g, '_').replace(/_+/g, '_');
+}
+
+export function resolveMetric(name: string): RegisteredMetric | null {
+  const wanted = normaliseMetricName(name);
+  return METRIC_REGISTRY.find((m) => normaliseMetricName(m.name) === wanted) ?? null;
+}
+
+/**
+ * Budget key: the population, not the label.
+ *
+ * `cohort` and `observations` are independent parameters and nothing checks that the label
+ * describes the population, so keying on the label meant the same 1000 workspaces could be
+ * queried indefinitely by varying `?period=`. Hashing the contributing workspace ids makes
+ * the key a property of who is actually in the release.
+ */
+export function populationHash(workspaceIds: readonly string[]): string {
+  const distinct = [...new Set(workspaceIds)].sort();
+  return createHash('sha256').update(distinct.join('\n')).digest('hex');
 }
 
 export type ReleaseOutcome =
@@ -79,6 +141,20 @@ export function generaliseCount(n: number): number {
  */
 export const MAX_ROWS_PER_CONTRIBUTOR = 1;
 
+/**
+ * Refusal prose for each way the accounting can decline. Kept coarse deliberately: a
+ * refusal that named the workspace at its cap, or the rung already claimed, would be a
+ * free oracle on the cohort's composition (the shape of F-6).
+ */
+const SPEND_REFUSALS: Record<ReleaseSpendRefusal, string> = {
+  privacy_budget_exhausted:
+    'This population has answered its maximum number of queries for the period. It refreshes next period.',
+  workspace_epsilon_exhausted:
+    'One or more contributors to this cohort have reached their privacy budget for the period. It refreshes next period.',
+  cohort_rung_already_released:
+    'This metric has already been published for these contributors this period, under a different cohort definition. Only one cohort per contributor per metric per period is released.',
+};
+
 function percentile(sorted: readonly number[], p: number): number {
   if (sorted.length === 0) throw new Error('release-gate: empty distribution');
   const idx = (sorted.length - 1) * p;
@@ -122,6 +198,30 @@ export function gateRelease(
     };
   }
 
+  // 1b. Resolve the metric against the fixed registry. A name that survives normalisation
+  //     and is not registered is not a metric we publish, and must not be able to open a
+  //     budget line of its own by existing.
+  const registered = resolveMetric(metric.name);
+  if (!registered) {
+    return {
+      released: false,
+      reason: 'unknown_metric',
+      explanation: `No metric named "${metric.name}" is published. Metrics come from a fixed registry.`,
+    };
+  }
+  if (metric.lo !== registered.lo || metric.hi !== registered.hi) {
+    // Refuse rather than silently substituting: the caller and the gate disagree about
+    // what the numbers mean, and the domain is the mean's sensitivity and the mechanisms'
+    // clamp. Guessing which of the two is right is not the gate's job.
+    return {
+      released: false,
+      reason: 'metric_domain_mismatch',
+      explanation:
+        `Metric "${registered.name}" is published over [${registered.lo}, ${registered.hi}], ` +
+        `not [${metric.lo}, ${metric.hi}]. Domain bounds come from the registry.`,
+    };
+  }
+
   // 2. k-anonymity.
   const verdict = checkKAnonymity(eligible, {
     minContributors: opts.minContributors,
@@ -137,15 +237,32 @@ export function gateRelease(
     };
   }
 
-  // 3. Privacy budget.
+  // 3. Privacy budget — keyed on the population and a registry metric id, and charged to
+  //    every contributing workspace (F-3, F-4).
+  //
+  //    The old key was `${cohortKeyString(cohort)}::${metric.name}`, both halves of which
+  //    the caller supplies: `period` arrives from `?period=` and `metric.name` was a free
+  //    string, so 50 releases of one identical population cleared a budget permitting 10
+  //    by varying either. Worse, the four nested rungs of the coarsening ladder each drew
+  //    a full 1.0 while every per-cohort ledger honestly reported 1.0, because epsilon
+  //    composes over subjects and the ledger was counting labels.
   const epsilon = opts.epsilonPerQuery ?? DEFAULT_EPSILON_PER_QUERY;
-  const budgetKey = `${cohortKeyString(cohort)}::${metric.name}`;
-  if (!opts.budget.trySpend(budgetKey, epsilon)) {
+  const workspaceIds = [...new Set(eligible.map((o) => o.workspaceId))].sort();
+  const budgetKey = `${populationHash(workspaceIds)}::${registered.id}`;
+
+  const spend = opts.budget.trySpendRelease({
+    budgetKey,
+    workspaceIds,
+    metricId: registered.id,
+    period: cohort.period,
+    cohortLabel: cohortKeyString(cohort),
+    epsilon,
+  });
+  if (!spend.ok) {
     return {
       released: false,
-      reason: 'privacy_budget_exhausted',
-      explanation:
-        'This cohort has answered its maximum number of queries for the period. It refreshes next period.',
+      reason: spend.reason,
+      explanation: SPEND_REFUSALS[spend.reason],
     };
   }
 
@@ -238,7 +355,9 @@ export function gateRelease(
   // the ε budget still caps how many times a cohort can be asked.
   const release: AggregateRelease = {
     cohort,
-    metric: metric.name,
+    // The registry's canonical name, not the caller's string — a whitespace variant must
+    // not survive into a published release or its provenance preimage.
+    metric: registered.name,
     contributorCount: generaliseCount(verdict.contributorCount),
     subjectCount: generaliseCount(verdict.subjectCount),
     percentiles: {
@@ -265,9 +384,9 @@ export function gateRelease(
       [
         consentLedgerHead,
         cohortKeyString(cohort),
-        metric.name,
-        metric.lo,
-        metric.hi,
+        registered.name,
+        registered.lo,
+        registered.hi,
         release.contributorCount,
         release.subjectCount,
         release.percentiles.p10,

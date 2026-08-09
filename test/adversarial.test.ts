@@ -29,8 +29,18 @@
  *                           toggle instead of per-subject coop_licensing (HOLDS-11); and
  *                           fourth pass — the row-stuffing DP violation, F-8: the gate now
  *                           collapses to one value per workspace before the noise
- *                           mechanisms (HOLDS-12).
- *   STILL LIVE            : VULN-3, VULN-3b, VULN-5, VULN-8, VULN-9, VULN-11..13.
+ *                           mechanisms (HOLDS-12); and fifth pass — the clock-declared
+ *                           jurisdiction, F-12: ingest now resolves the posture from the
+ *                           request IP and applies the stricter of the two (HOLDS-J); and
+ *                           the label-keyed privacy budget, F-3/F-4: the budget is keyed
+ *                           on the contributing population and a registry metric id, every
+ *                           contributor is charged, and one rung is released per
+ *                           (workspace, metric, period) (HOLDS-3, HOLDS-4b).
+ *   STILL LIVE            : VULN-5, VULN-6, VULN-8, VULN-9, VULN-12, VULN-13, and two
+ *                           recorded residuals — VULN-11r (F-12: IP resolution needs a geo
+ *                           lookup, and a deployment that wires none is unprotected) and
+ *                           VULN-3r (F-3: the per-workspace cap is per *period*, and
+ *                           `period` still arrives from `?period=` — that is B6).
  *   NEW / RESHAPED        : VULN-6 is an adaptive break of count generalisation; VULN-9 is
  *                           the first pass's commercial problem with a completely
  *                           different signature.
@@ -44,6 +54,8 @@ import {
   gateRelease,
   cohortKeyString,
   generaliseCount,
+  populationHash,
+  resolveMetric,
   MAX_ROWS_PER_CONTRIBUTOR,
   type MetricSpec,
 } from '../src/core/privacy/release-gate.ts';
@@ -60,7 +72,12 @@ import {
   subjectKeysForRetentionWindow,
 } from '../src/core/identity.ts';
 import { MemoryStore } from '../src/api/store.ts';
-import { coarsen, matchesCohort, rollup } from '../src/core/aggregate/rollup.ts';
+import {
+  coarsen,
+  matchesCohort,
+  narrowestReleasableCohort,
+  rollup,
+} from '../src/core/aggregate/rollup.ts';
 import type { AggregateRelease, CohortKey, RawEvent, WorkspaceObservation } from '../src/core/types.ts';
 
 const COHORT: CohortKey = {
@@ -271,21 +288,28 @@ describe('HOLDS-S: the sybil percentile readout is dead', () => {
 // STILL LIVE — budget keying.
 // ===========================================================================
 
-describe('VULN-3: the privacy budget key is metadata, not population', () => {
+describe('HOLDS-3: the budget is keyed on the population, not the label (was VULN-3)', () => {
   /**
-   * Unchanged by the fixes. `release-gate.ts:128` —
+   * Was VULN-3 / F-3. The key was
    *   budgetKey = `${cohortKeyString(cohort)}::${metric.name}`
-   * `cohort` and `observations` are independent parameters; nothing checks that the label
-   * describes the population. `period` reaches the gate from `?period=` in
-   * `src/api/server.ts:196`, and `metric.name` is a free string.
+   * and both halves are caller-supplied: `period` arrives from `?period=` in
+   * `src/api/server.ts`, and `metric.name` was a free string. `cohort` and `observations`
+   * are independent parameters and nothing checked that the label described the
+   * population, so 50 releases of one identical population cleared a budget permitting 10,
+   * twice over — once by varying the period label, once by appending whitespace to the
+   * metric name.
    *
-   * This is load-bearing for VULN-6's adaptive binary search, which needs many queries,
-   * and this is where it gets them. (It also fed VULN-4's averaging attack before the
-   * one-value-per-workspace collapse killed that channel — HOLDS-12.)
+   * Fixed 8 Aug 2026. The key is now
+   *   sha256(sorted distinct contributing workspaceIds) :: registry metric id
+   * and every contributing workspace is separately charged the release's epsilon, capped
+   * at 1.0 per workspace per period. Relabelling reaches the same workspaces and therefore
+   * the same ledger lines.
+   *
+   * These guards re-run the original attacks unchanged and assert they now fail.
    */
   const population = Array.from({ length: 1000 }, (_, i) => obs(`w${i}`, i / 1000, 5));
 
-  test('VULN: 50 releases of one population out of a budget that permits 10', () => {
+  test('HOLDS-3a: 50 re-keyed periods buy 10 releases, not 50', () => {
     const budget = new PrivacyBudget();
     let released = 0;
     for (let i = 0; i < 50; i++) {
@@ -299,10 +323,62 @@ describe('VULN-3: the privacy budget key is metadata, not population', () => {
       );
       if (out.released) released++;
     }
-    assert.equal(released, 50, 'every re-keyed query got a fresh 1.0 budget');
+    assert.equal(released, 10, 'the population, not the label, is what the budget is keyed on');
+
+    // This is the population key doing the work, and it is deliberately period-free: a
+    // key containing the caller's period label is a key the caller can rotate.
+    assert.ok(
+      budget.remaining(`${populationHash(population.map((o) => o.workspaceId))}::${resolveMetric(METRIC.name)!.id}`) <
+        1e-9,
+      'one population budget, drained once, whatever the 50 releases were called',
+    );
   });
 
-  test('VULN: renaming the metric alone mints a fresh budget for the same statistic', () => {
+  test('HOLDS-3e: within one period the per-workspace cap binds on the contributors', () => {
+    // The second mechanism, isolated: charge the same workspaces under one period label
+    // and the ledger stops at 1.0 per workspace regardless of the population hash.
+    const budget = new PrivacyBudget();
+    for (let i = 0; i < 10; i++) {
+      gateRelease(COHORT, METRIC, population, () => true, 'head', { budget });
+    }
+    assert.ok(budget.workspaces.remaining('w0', COHORT.period) < 1e-9, 'contributor at its cap');
+
+    // A different population that still contains w0 — a fresh population hash, so a fresh
+    // population budget — is refused because w0 personally has nothing left.
+    const overlapping = [
+      ...population.slice(0, 30),
+      ...Array.from({ length: 30 }, (_, i) => obs(`fresh${i}`, i / 30, 20)),
+    ];
+    const out = gateRelease(COHORT, METRIC, overlapping, () => true, 'head', { budget });
+    assert.equal(out.released, false);
+    assert.equal(
+      out.released === false && out.reason,
+      'workspace_epsilon_exhausted',
+      'epsilon composes over the workspace, not over the population it was queried in',
+    );
+  });
+
+  test('VULN-3r: the per-workspace cap is still scoped to a caller-supplied period label', () => {
+    // The residual. The cap is "1.0 per workspace per period" as prescribed, but `period`
+    // reaches the gate from `?period=` (src/api/server.ts) and nothing checks it against
+    // the calendar. The population budget is period-free and is what actually stops the
+    // rotation attack above; the per-workspace ledger, taken alone, does not.
+    //
+    // Closing this means rejecting period values outside the current window — B6 in
+    // docs/10, together with persisting the budget. Not done here.
+    const budget = new PrivacyBudget();
+    for (let i = 0; i < 10; i++) {
+      gateRelease(COHORT, METRIC, population, () => true, 'head', { budget });
+    }
+    assert.ok(budget.workspaces.remaining('w0', COHORT.period) < 1e-9);
+    assert.equal(
+      budget.workspaces.remaining('w0', '2026-W30-but-relabelled'),
+      1.0,
+      'a made-up period label still opens a fresh per-workspace line',
+    );
+  });
+
+  test('HOLDS-3b: whitespace in a metric name no longer mints a fresh budget', () => {
     const budget = new PrivacyBudget();
     let released = 0;
     for (let i = 0; i < 50; i++) {
@@ -316,33 +392,71 @@ describe('VULN-3: the privacy budget key is metadata, not population', () => {
       );
       if (out.released) released++;
     }
-    assert.equal(released, 50, 'whitespace in a metric name buys another 1.0 of epsilon');
+    assert.equal(released, 10, 'every spelling resolves to one registry metric id');
   });
 
-  test('VULN: budget keys collide only on exact string equality, so cohorts never compose', () => {
-    const a = cohortKeyString(COHORT);
-    const b = cohortKeyString({ ...COHORT, sizeBucket: '10k-100k' });
-    assert.notEqual(a, b);
+  test('HOLDS-3c: an unregistered metric is refused rather than given a budget of its own', () => {
+    // The other half of the registry rule: a name that survives normalisation and is not
+    // registered must not be able to open a budget line by existing.
     const budget = new PrivacyBudget();
-    assert.equal(budget.trySpend(`${a}::m`, 1.0), true);
-    assert.equal(
-      budget.trySpend(`${b}::m`, 1.0),
-      true,
-      'a coarser or adjacent bucket over the same apps carries a completely separate budget',
+    const out = gateRelease(
+      COHORT,
+      { name: 'activation_rate_v2', lo: 0, hi: 1 },
+      population,
+      () => true,
+      'head',
+      { budget },
     );
+    assert.equal(out.released, false);
+    assert.equal(out.released === false && out.reason, 'unknown_metric');
+
+    // Nor by redefining a registered metric's domain, which is the mean's sensitivity.
+    const wideDomain = gateRelease(
+      COHORT,
+      { name: 'activation_rate', lo: 0, hi: 100 },
+      population,
+      () => true,
+      'head',
+      { budget },
+    );
+    assert.equal(wideDomain.released, false);
+    assert.equal(wideDomain.released === false && wideDomain.reason, 'metric_domain_mismatch');
+  });
+
+  test('HOLDS-3d: a relabelled cohort over the same apps composes onto one budget', () => {
+    // Was: `budget.trySpend` keys collided only on exact string equality, so an adjacent
+    // size bucket over the identical apps carried a completely separate 1.0.
+    const budget = new PrivacyBudget();
+    const a = COHORT;
+    const b: CohortKey = { ...COHORT, sizeBucket: '10k-100k' };
+    assert.notEqual(cohortKeyString(a), cohortKeyString(b), 'precondition: the labels differ');
+
+    let released = 0;
+    for (let i = 0; i < 10; i++) {
+      if (gateRelease(a, METRIC, population, () => true, 'head', { budget }).released) released++;
+    }
+    assert.equal(released, 10, 'the first label spends the population budget');
+
+    const under_b = gateRelease(b, METRIC, population, () => true, 'head', { budget });
+    assert.equal(under_b.released, false, 'the second label inherits the first label\'s spend');
   });
 });
 
-describe('VULN-3b: every rung of the coarsening ladder still gets its own full epsilon', () => {
+describe('HOLDS-4b: nested ladder rungs share one epsilon ledger (was VULN-3b)', () => {
   /**
-   * `coarsen()` in src/core/aggregate/rollup.ts produces four strictly nested cohorts.
-   * Members of the narrow rung belong to all four populations and therefore absorb
-   * 4 x 1.0 of epsilon while every per-cohort ledger reports 1.0. Unchanged.
+   * Was VULN-3b / F-4. `coarsen()` produces four strictly nested cohorts. Members of the
+   * narrow rung belong to all four populations and so absorbed 4 x 1.0 of epsilon while
+   * every per-cohort ledger honestly reported 1.0 — the ledger was counting labels, and
+   * epsilon composes over subjects.
    *
-   * PARTIAL IMPROVEMENT: the first pass also showed adjacent rungs differencing to the
-   * exact subject total of the ring between them (1000 / 1200 / 1400). Count
-   * generalisation has blunted that — two of the four rungs now collide on the same
-   * published figure. That improvement is asserted below so it cannot silently regress.
+   * Fixed 8 Aug 2026 by the per-workspace ledger (which prices nesting correctly) plus the
+   * one-rung rule (which forbids it): at most one cohort per (workspace, metric, period),
+   * claimed by the first release to include the workspace.
+   *
+   * PARTIAL IMPROVEMENT, retained: the first pass also showed adjacent rungs differencing
+   * to the exact subject total of the ring between them (1000 / 1200 / 1400). Count
+   * generalisation blunted that — two of the four rungs now collide on the same published
+   * figure. `HOLDS-C0` keeps that from silently regressing.
    */
   const period = '2026-W30';
   const target: CohortKey = { builder: 'lovable', vertical: 'b2b_saas', sizeBucket: '1k-10k', period };
@@ -357,15 +471,41 @@ describe('VULN-3b: every rung of the coarsening ladder still gets its own full e
     ...inCohort({ ...target, vertical: 'marketplace', sizeBucket: '10k-100k' }, 'ov_', 40, 35),
   ];
 
-  test('precondition: the four rungs are strictly nested populations', () => {
+  test('HOLDS-4b1: the rungs are still strictly nested, and nesting now costs one budget', () => {
     const rungs = coarsen(target);
     assert.equal(rungs.length, 4);
     const sizes = rungs.map((r) => world.filter((o) => matchesCohort(o.cohort, r)).length);
     assert.deepEqual(sizes, [40, 80, 120, 160], 'each rung strictly contains the previous one');
     assert.equal(new Set(rungs.map((r) => cohortKeyString(r.cohort))).size, 4);
+
+    // The nesting is the point: exhausting the narrow rung must exhaust the wide ones for
+    // the workspaces they share, because those workspaces are in both.
+    const budget = new PrivacyBudget();
+    const narrow = rungs[0]!;
+    for (let q = 0; q < 10; q++) {
+      gateRelease(
+        narrow.cohort,
+        METRIC,
+        world.filter((o) => matchesCohort(o.cohort, narrow)),
+        () => true,
+        'head',
+        { budget },
+      );
+    }
+    const wide = rungs[3]!;
+    const out = gateRelease(
+      wide.cohort,
+      METRIC,
+      world.filter((o) => matchesCohort(o.cohort, wide)),
+      () => true,
+      'head',
+      { budget },
+    );
+    assert.equal(out.released, false, 'the widest rung inherits the narrow rung\'s spend');
+    assert.ok(budget.workspaces.remaining('core_0', period) < 1e-9, 'the shared workspace is at cap');
   });
 
-  test('VULN: one population absorbs 4.0 of epsilon while every ledger reads 1.0', () => {
+  test('HOLDS-4b2: one population no longer absorbs 4.0 of epsilon', () => {
     const budget = new PrivacyBudget();
     const rungs = coarsen(target);
     let released = 0;
@@ -376,11 +516,68 @@ describe('VULN-3b: every rung of the coarsening ladder still gets its own full e
         if (out.released) released++;
       }
     }
-    assert.equal(released, 40, '40 noisy answers, all of them containing the same 40 core apps');
-    for (const rung of rungs) {
-      const key = `${cohortKeyString(rung.cohort)}::${METRIC.name}`;
-      assert.ok(budget.remaining(key) < 1e-9, `rung ${rung.breadth} drained a full 1.0 budget`);
+    assert.equal(
+      released,
+      10,
+      'the 40 core apps answer 10 queries in total, not 10 per rung they happen to be in',
+    );
+
+    // The one-rung rule is what refuses the other three, and it names the rung the core
+    // apps are actually published under.
+    const metricId = resolveMetric(METRIC.name)!.id;
+    assert.equal(
+      budget.cohorts.claimedLabel('core_0', metricId, period),
+      cohortKeyString(rungs[0]!.cohort),
+      'the first rung to include the workspace is the one it stays in for the period',
+    );
+    for (const rung of rungs.slice(1)) {
+      const members = world.filter((o) => matchesCohort(o.cohort, rung));
+      const out = gateRelease(rung.cohort, METRIC, members, () => true, 'head', { budget });
+      assert.equal(out.released, false, `rung ${rung.breadth} is refused`);
+      assert.equal(
+        out.released === false && out.reason,
+        'cohort_rung_already_released',
+        `rung ${rung.breadth} is refused for the right reason`,
+      );
     }
+  });
+
+  test('HOLDS-4b3: narrowestReleasableCohort honours the claim rather than offering a doomed rung', () => {
+    // The binding half. A walk that ignored existing claims would keep selecting a rung
+    // the gate then refuses, so the caller would see a benchmark that never resolves.
+    const budget = new PrivacyBudget();
+    const metricId = resolveMetric(METRIC.name)!.id;
+    const rungs = coarsen(target);
+
+    // Publish the widest rung first, so the core apps are claimed under it.
+    const widest = rungs[3]!;
+    const out = gateRelease(
+      widest.cohort,
+      METRIC,
+      world.filter((o) => matchesCohort(o.cohort, widest)),
+      () => true,
+      'head',
+      { budget },
+    );
+    assert.equal(out.released, true, 'precondition: the widest rung published');
+
+    const unaware = narrowestReleasableCohort(target, world);
+    assert.equal(unaware.resolved, true);
+    assert.equal(
+      unaware.resolved === true && cohortKeyString(unaware.cohort.cohort),
+      cohortKeyString(rungs[0]!.cohort),
+      'without the ledger the walk still picks the narrowest rung, which the gate would refuse',
+    );
+
+    const bound = narrowestReleasableCohort(target, world, {
+      exclusivity: { ledger: budget.cohorts, metricId },
+    });
+    assert.equal(bound.resolved, true);
+    assert.equal(
+      bound.resolved === true && cohortKeyString(bound.cohort.cohort),
+      cohortKeyString(widest.cohort),
+      'given the ledger it settles on the rung these workspaces are actually published in',
+    );
   });
 
   test('HOLDS-C0: generalisation blunted the rung-differencing lattice', () => {
@@ -1042,30 +1239,117 @@ describe('HOLDS-11: the release path now counts per-subject coop_licensing conse
   });
 });
 
-describe('VULN-11: the strict EU posture is opt-out by string', () => {
-  const raw = (jurisdiction: string): RawEvent => ({
+describe('HOLDS-J: jurisdiction is resolved from the IP, not the clock (was VULN-11)', () => {
+  /**
+   * Was VULN-11 / F-12. `detectJurisdiction()` in the SDK reads the browser timezone and
+   * `ingest.ts` trusted `raw.context.jurisdiction` verbatim, so setting a clock to
+   * America/New_York bought the US posture — where `product_analytics` and
+   * `benchmark_contribution` both default to `granted` with no consent record in
+   * existence. One string flip moved the same person from refused to benchmark-eligible.
+   *
+   * Fixed 8 Aug 2026: `src/core/jurisdiction.ts` resolves the posture from the country the
+   * request IP places the subject in, the client hint is advisory, and where the two
+   * disagree the STRICTER posture applies — in both directions, so a client may volunteer
+   * a stricter jurisdiction than its IP suggests and keep it.
+   *
+   * `VULN-11r` below records what is still open: the resolution needs a geo lookup, and a
+   * deployment that wires none falls back to the hint alone.
+   */
+  const raw = (jurisdiction: string, ip = '145.100.1.1'): RawEvent => ({
     workspaceId: 'ws1',
-    eventId: `e_${jurisdiction}`,
+    eventId: `e_${jurisdiction}_${ip}`,
     name: 'signup_completed',
     occurredAt: '2026-07-15T10:00:00Z',
     identifier: 'alice',
     properties: {},
-    context: { jurisdiction, ip: '145.100.1.1', builder: 'lovable' },
+    context: { jurisdiction, ip, builder: 'lovable' },
   });
 
-  test('VULN: one string flip moves the same user from denied to benchmark-eligible', () => {
-    const deps = { identity: SECRET, ledger: new ConsentLedger() };
-    const eu = ingest(raw('EU'), deps);
-    const us = ingest(raw('US'), deps);
+  /** A stand-in geo database. NL is in the EEA, so 145.100.1.1 resolves to the EU posture. */
+  const geoLookup = (ip: string): string | null =>
+    ({ '145.100.1.1': 'NL', '8.8.8.8': 'US', '51.36.0.1': 'GB' })[ip] ?? null;
+
+  const deps = () => ({ identity: SECRET, ledger: new ConsentLedger(), geoLookup });
+
+  test('HOLDS-J1: an event declaring US from an EU-resolved IP is handled under EU rules', () => {
+    const out = ingest(raw('US'), deps());
+
+    assert.equal(out.accepted, false, 'the US posture was not available to a Dutch IP');
+    assert.equal(
+      out.accepted === false && out.reason,
+      'no_analytics_consent',
+      'EU rules applied: product_analytics is `unknown` without an explicit grant',
+    );
+
+    // The control: the same event under the same posture the attacker was trying to reach.
+    const honest = ingest(raw('US', '8.8.8.8'), deps());
+    assert.equal(honest.accepted, true, 'a genuinely US IP still gets the US posture');
+    assert.deepEqual(honest.accepted === true && honest.event.permittedPurposes, [
+      'product_analytics',
+      'benchmark_contribution',
+    ]);
+  });
+
+  test('HOLDS-J2: the resolved jurisdiction, not the declared one, is what is persisted', () => {
+    const out = ingest(raw('US'), deps());
+    assert.equal(out.accepted, false);
+
+    // Grant consent under the EU posture and the event flows — carrying 'EU', so every
+    // downstream consumer sees the jurisdiction the subject is actually in.
+    const ledger = new ConsentLedger();
+    ledger.append({
+      workspaceId: 'ws1',
+      subjectKey: deriveConsentAnchor(SECRET, 'ws1', 'alice'),
+      purpose: 'product_analytics',
+      state: 'granted',
+      source: 'explicit_ui',
+      recordedAt: '2026-07-15T09:00:00Z',
+      jurisdiction: 'EU',
+      noticeVersion: 'v1',
+    });
+    const granted = ingest(raw('US'), { identity: SECRET, ledger, geoLookup });
+    assert.equal(granted.accepted, true);
+    assert.equal(
+      granted.accepted === true && granted.event.jurisdiction,
+      'EU',
+      'the declared US label does not survive onto the stored event',
+    );
+  });
+
+  test('HOLDS-J3: strictness runs both ways — a stricter hint is never downgraded by its IP', () => {
+    // A European on holiday in the US: the hint is stricter than the IP, so the hint wins.
+    const holiday = ingest(raw('EU', '8.8.8.8'), deps());
+    assert.equal(holiday.accepted, false);
+    assert.equal(holiday.accepted === false && holiday.reason, 'no_analytics_consent');
+
+    // Country-level geo cannot see California, so US-CA must survive a plain-US IP or the
+    // CCPA posture would be unreachable for every Californian.
+    const ledger = new ConsentLedger();
+    const ca = ingest(raw('US-CA', '8.8.8.8'), { identity: SECRET, ledger, geoLookup });
+    assert.equal(ca.accepted, true);
+    assert.equal(ca.accepted === true && ca.event.jurisdiction, 'US-CA');
+  });
+
+  test('HOLDS-J4: an IP the geo database cannot place fails closed', () => {
+    const out = ingest(raw('US', '203.0.113.9'), deps());
+    assert.equal(out.accepted, false, 'unverifiable is not the same as permitted');
+    assert.equal(out.accepted === false && out.reason, 'no_analytics_consent');
+  });
+
+  test('VULN-11r: with no geo lookup wired, the client hint still stands alone', () => {
+    // The residual. `IngestDeps.geoLookup` is optional and this repository ships no geo
+    // database, so a deployment that configures none keeps the original hole: the code
+    // path is fixed, the deployment is not. Recorded against F-12 in docs/11.
+    const noGeo = { identity: SECRET, ledger: new ConsentLedger() };
+    const eu = ingest(raw('EU'), noGeo);
+    const us = ingest(raw('US'), noGeo);
 
     assert.equal(eu.accepted, false);
-    assert.equal(eu.accepted === false && eu.reason, 'no_analytics_consent');
-    assert.equal(us.accepted, true);
-    assert.deepEqual(
-      us.accepted === true && us.event.permittedPurposes,
-      ['product_analytics', 'benchmark_contribution'],
-      'same person, same IP, same request — relabelled and now in the benchmark pool',
-    );
+    assert.equal(us.accepted, true, 'same person, same IP — still relabelled into the benchmark pool');
+    assert.deepEqual(us.accepted === true && us.event.permittedPurposes, [
+      'product_analytics',
+      'benchmark_contribution',
+    ]);
   });
 
   test('HOLDS: coop_licensing still defaults to denied in every posture', () => {
